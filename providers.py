@@ -98,6 +98,8 @@ DISPLAY = [
     ("warnAt", "Turn a meter red at % used", [("70%", 70), ("80%", 80), ("90%", 90), ("95%", 95)]),
     ("lowAlert", "Low usage ring", [("Off", "Off"), ("Ring", "Ring"), ("Pulsing ring", "Pulse")]),
     ("lowAlertAt", "Near-limit / ring when % left is at or below", [("5%", 5), ("10%", 10), ("20%", 20), ("30%", 30)]),
+    ("exhaustedMark", "Exhausted provider mark", [("Off", "Off"), ("Cross through badge", "Cross"), ("Skull on badge", "Skull")]),
+    ("showAuthMark", "Disconnected mark when unauthorised", [("Off", False), ("On (warning chip)", True)]),
     ("prepaidText", "Prepaid providers show", [("Balance", "Balance"), ("Spent today", "Today"), ("Spent this month", "Month")]),
     ("lowBalanceAt", "Ring when a balance drops to", [("Off", 0), ("$1", 1), ("$5", 5), ("$10", 10), ("$20", 20)]),
     ("openrouterLive", "OpenRouter numbers", [("Local estimates (no network)", False), ("Live from the OpenRouter API", True)]),

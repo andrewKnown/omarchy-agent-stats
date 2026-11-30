@@ -13,7 +13,7 @@ keys Omarchy reads (OPENROUTER_API_KEY / OPENROUTER_MANAGEMENT_KEY or
 ~/.config/omarchy/agents/openrouter.json), sent only to openrouter.ai.
 
 Claude: Anthropic's usage endpoint (the one Claude Code's /usage reads) for
-extra usage this month, with the access token Claude Code keeps in
+extra usage this month and the plan limits, with the access token Claude Code keeps in
 $CLAUDE_CONFIG_DIR/.credentials.json, sent only to api.anthropic.com, never
 refreshed or stored; skipped while it has lapsed.
 
@@ -22,10 +22,12 @@ and tokens today, with a short-lived token from `gcloud auth
 print-access-token`, sent only to monitoring.googleapis.com, never stored.
 Google has no API for Gemini spend or balance.
 
-A check never runs more often than its age (with floors: Claude 180 s,
-OpenRouter 30 s, Gemini 60 s); a failed one keeps the last good answer,
-marked stale.
+Periodic checks reuse recent results (defaults: Claude 300 s, OpenRouter
+55 s, Gemini 300 s). A failed check can keep the last good answer, marked
+stale.
 """
+import fcntl
+import http.client
 import importlib.util
 import json
 import os
@@ -36,6 +38,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 
 _spec = importlib.util.spec_from_file_location("agent_stats_common", os.path.join(os.path.dirname(os.path.abspath(__file__)), "common.py"))
 _common = importlib.util.module_from_spec(_spec)
@@ -51,14 +54,9 @@ OPENROUTER_MIN_AGE = 55  # seconds between live checks
 def openrouter_keys():
     api, manager = os.environ.get("OPENROUTER_API_KEY", ""), os.environ.get("OPENROUTER_MANAGEMENT_KEY", "")
     config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
-    try:
-        with open(os.path.join(config, "omarchy", "agents", "openrouter.json"), encoding="utf-8") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict):
-            api = api or str(data.get("apiKey") or "")
-            manager = manager or str(data.get("managementKey") or "")
-    except (OSError, ValueError):
-        pass
+    data = load_spend(os.path.join(config, "omarchy", "agents", "openrouter.json"))
+    api = api or text(data.get("apiKey"), 512)
+    manager = manager or text(data.get("managementKey"), 512)
     clean = lambda k: k.strip() if 0 < len(k.strip()) < 512 and k.strip().isprintable() and " " not in k.strip() else ""
     return clean(api), clean(manager)
 
@@ -70,9 +68,12 @@ def openrouter_get(path, key, kind=dict, *, payload=None):
         data=json.dumps(payload).encode() if payload is not None else None)
     request.add_unredirected_header("Authorization", "Bearer " + key)
     # Checks run in the background, so a slow answer only costs this check.
-    with urllib.request.urlopen(request, timeout=20) as response:
-        body = response.read(2_000_000)
-    response_data = json.loads(body)
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            response_data = _common.read_json(response)
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise
     data = response_data.get("data") if isinstance(response_data, dict) else None
     if not isinstance(data, kind):
         raise ValueError("no data")
@@ -137,7 +138,7 @@ def account_spend(manager):
     """Spend today, this week and this month summed over every key on the
     account, from the management-key-only GET /keys (paged)."""
     totals, seen = {name: 0.0 for _, name in SPEND_FIELDS}, 0
-    for page in range(20):
+    for _ in range(20):
         keys = openrouter_get("/keys?offset=%d" % seen, manager, list)
         if not keys:
             break
@@ -146,6 +147,8 @@ def account_spend(manager):
                 for field, name in SPEND_FIELDS:
                     totals[name] += money(key.get(field)) or 0.0
         seen += len(keys)
+    else:
+        raise ValueError("incomplete keys listing")
     return {name: round(value, 4) for name, value in totals.items()}, seen
 
 
@@ -156,11 +159,8 @@ def openrouter_live(cache_path):
     if not api and not manager:
         return None
     cached = load_spend(cache_path)
-    try:
-        fetched = float(cached.get("fetchedAt") or 0)
-    except (TypeError, ValueError):
-        fetched = 0
-    if cached.get("ok") and not FORCED and time.time() - fetched < still_fresh(age_arg("openrouter-age", OPENROUTER_MIN_AGE, 30)):
+    fetched = _common.stamp_seconds(cached.get("fetchedAt"))
+    if cached.get("ok") and not FORCED and 0 <= time.time() - fetched < still_fresh(age_arg("openrouter-age", OPENROUTER_MIN_AGE, 30)):
         return cached
     result, errors = {}, []
     # With a management key, spend is the whole account's: every key summed.
@@ -168,7 +168,7 @@ def openrouter_live(cache_path):
         try:
             spend, count = account_spend(manager)
             result.update(spend, scope="account", keyCount=count)
-        except (OSError, ValueError, urllib.error.URLError) as error:
+        except (OSError, ValueError, http.client.HTTPException) as error:
             refused = isinstance(error, urllib.error.HTTPError) and error.code in (401, 403)
             errors.append("keys: " + ("refused" if refused else type(error).__name__))
             # A slow or failed answer isn't a refusal: keep the account's last
@@ -180,7 +180,7 @@ def openrouter_live(cache_path):
             result["tokens"] = tokens
             if spend_stats is not None:
                 result["spendStats"] = spend_stats
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException):
             # Token analytics permissions and availability are independent of spend.
             pass
     # Otherwise, or if that failed, the one key's own spend and limit.
@@ -196,7 +196,7 @@ def openrouter_live(cache_path):
             if limit and remaining is not None:
                 result["limit"], result["limitRemaining"] = limit, min(remaining, limit)
                 result["limitReset"] = text(key.get("limit_reset") or "", 12)
-        except (OSError, ValueError, urllib.error.URLError) as error:
+        except (OSError, ValueError, http.client.HTTPException) as error:
             errors.append("key: " + type(error).__name__)
     # Either key may be the one OpenRouter answers /credits for; a refusal
     # only matters when neither gets the balance.
@@ -209,7 +209,7 @@ def openrouter_live(cache_path):
                 result.update(remaining=round(max(0.0, total - used), 4), funded=round(total, 4), spent=round(used, 4))
             credit_errors = []
             break
-        except (OSError, ValueError, urllib.error.URLError) as error:
+        except (OSError, ValueError, http.client.HTTPException) as error:
             refused = isinstance(error, urllib.error.HTTPError) and error.code in (401, 403)
             credit_errors.append("credits: " + ("refused" if refused else type(error).__name__))
             if not refused:
@@ -281,7 +281,7 @@ def gcloud_token():
         return None, "gcloud not installed"
     try:
         out = subprocess.run([gcloud, "auth", "print-access-token"], capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as error:
         return None, "gcloud: " + type(error).__name__
     token = out.stdout.strip()
     if out.returncode != 0 or not token or not token.isprintable() or len(token) > 4096:
@@ -304,9 +304,12 @@ def monitoring_series(project, token, metric_filter, start, end, group_by):
         ("aggregation.crossSeriesReducer", "REDUCE_SUM"),
     ] + [("aggregation.groupByFields", g) for g in group_by])
     request = urllib.request.Request(MONITORING + quote(project) + "/timeSeries?" + query,
-                                     headers={"Authorization": "Bearer " + token, "User-Agent": "omarchy-agent-stats"})
+                                     headers={"User-Agent": "omarchy-agent-stats"})
+    request.add_unredirected_header("Authorization", "Bearer " + token)
     with urllib.request.urlopen(request, timeout=10) as response:
-        data = json.loads(response.read(2_000_000))
+        data = _common.read_json(response)
+    if not isinstance(data, dict) or data.get("nextPageToken"):
+        raise ValueError("incomplete monitoring data")
     out = []
     for series in data.get("timeSeries") or []:
         labels = (series.get("metric") or {}).get("labels") or {}
@@ -314,9 +317,12 @@ def monitoring_series(project, token, metric_filter, start, end, group_by):
         for point in series.get("points") or []:
             value = point.get("value") or {}
             try:
-                total += float(value.get("int64Value", value.get("doubleValue", 0)))
-            except (TypeError, ValueError):
-                pass
+                count = float(value.get("int64Value", value.get("doubleValue", 0)))
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ValueError("invalid monitoring count") from error
+            if not 0 <= count < 10**13:
+                raise ValueError("invalid monitoring count")
+            total += count
         out.append(({k: text(v, 64) for k, v in labels.items()}, total))
     return out
 
@@ -350,13 +356,10 @@ def gemini_project(project, token, start, end):
 
 def gemini_usage(projects, cache_path):
     cached = load_spend(cache_path)
-    try:
-        fetched = float(cached.get("fetchedAt") or 0)
-    except (TypeError, ValueError):
-        fetched = 0
+    fetched = _common.stamp_seconds(cached.get("fetchedAt"))
     today = datetime.now().astimezone().date().isoformat()
     same = cached.get("projects") == projects and cached.get("day") == today
-    if same and cached.get("ok") and not FORCED and time.time() - fetched < still_fresh(age_arg("gemini-age", GEMINI_MIN_AGE, 60)):
+    if same and cached.get("ok") and not FORCED and 0 <= time.time() - fetched < still_fresh(age_arg("gemini-age", GEMINI_MIN_AGE, 60)):
         return cached
     token, error = gcloud_token()
     if token:
@@ -371,8 +374,9 @@ def gemini_usage(projects, cache_path):
                 usage["id"] = project
                 return usage, None
             except urllib.error.HTTPError as err:
-                return None, "%s: HTTP %d" % (project, err.code)
-            except (OSError, ValueError, urllib.error.URLError) as err:
+                with err:
+                    return None, "%s: HTTP %d" % (project, err.code)
+            except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException) as err:
                 return None, "%s: %s" % (project, type(err).__name__)
 
         from concurrent.futures import ThreadPoolExecutor
@@ -411,6 +415,7 @@ CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 # Anthropic's rate limit with Omarchy's own Claude limits checks, and extra
 # usage spend moves slowly.
 CLAUDE_MIN_AGE = 300
+CLAUDE_FAILURE_RETRY = 60
 
 
 def minor_amount(obj):
@@ -449,69 +454,119 @@ def parse_extra(payload):
     return result
 
 
-def claude_extra(cache_path):
-    """Claude's extra usage this month, or None when there's no sign-in."""
-    config = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
-    try:
-        with open(os.path.join(config, ".credentials.json"), encoding="utf-8") as fh:
-            oauth = json.load(fh).get("claudeAiOauth") or {}
-    except (OSError, ValueError, AttributeError):
-        return None
-    token = oauth.get("accessToken") if isinstance(oauth, dict) else None
-    if not isinstance(token, str) or not 0 < len(token) < 4096 or not token.isprintable():
-        return None
-    cached = load_spend(cache_path)
-    try:
-        fetched = float(cached.get("fetchedAt") or 0)
-    except (TypeError, ValueError):
-        fetched = 0
-    if cached.get("ok") and not FORCED and time.time() - fetched < still_fresh(age_arg("claude-age", CLAUDE_MIN_AGE, CLAUDE_MIN_AGE)):
-        return cached
-    # After a 429, wait as long as Anthropic asked before trying again.
-    try:
-        retry_at = float(cached.get("retryAt") or 0)
-    except (TypeError, ValueError):
-        retry_at = 0
-    if retry_at > time.time():
-        return cached
-    # Space this out from Omarchy's own Claude checks, which ask the same
-    # endpoint and share its rate limit: skip a run within a minute of one.
-    omarchy = load_spend(os.path.join(os.path.dirname(state_dir()), "omarchy", "agents", "usage", "claude.json"))
-    omarchy_checked = _common.stamp_seconds(omarchy.get("limitsFetchedAt"))
-    if 0 < time.time() - omarchy_checked < 60 and cached.get("ok"):
-        return dict(cached, _deferred=True)
-    retry = {}
-    expires = oauth.get("expiresAt")
-    if isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires / 1000 < time.time():
-        error = "sign-in lapsed; opening Claude Code renews it"
-    else:
-        try:
-            request = urllib.request.Request(CLAUDE_USAGE_URL, headers={
-                "Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20",
-                "Accept": "application/json", "User-Agent": "omarchy-agent-stats"})
-            with urllib.request.urlopen(request, timeout=8) as response:
-                payload = json.loads(response.read(1_000_000))
-            result = parse_extra(payload if isinstance(payload, dict) else {})
-            result.update(ok=True, stale=False, fetchedAt=time.time())
-            save_spend(cache_path, result)
-            return result
-        except urllib.error.HTTPError as err:
-            if err.code == 429:
+def parse_limits(payload):
+    """The plan limits in the same answer, labelled as Omarchy labels them.
+    Percent is 0-100."""
+    rows = [("Session (5-hour)", payload.get("five_hour"), "utilization"),
+            ("Weekly (7-day)", payload.get("seven_day"), "utilization")]
+    scoped = payload.get("limits")
+    for item in scoped[:32] if isinstance(scoped, list) else []:
+        scope = item.get("scope") if isinstance(item, dict) else None
+        model = scope.get("model") if isinstance(scope, dict) else None
+        if not isinstance(model, dict):
+            continue
+        name = text(model.get("display_name") or model.get("id") or "", 24)
+        kind = str(item.get("kind") or "").lower()
+        window = ("Monthly" if "month" in kind else "Weekly" if "week" in kind or "day" in kind
+                  else "Session" if "hour" in kind or "session" in kind else "")
+        if name:
+            rows.append(((name + " " + window).strip(), item, "percent"))
+    limits, seen = [], set()
+    for label, item, key in rows:
+        raw = item.get(key) if isinstance(item, dict) else None
+        percent = money(raw.strip().removesuffix("%") if isinstance(raw, str) else raw)
+        if percent is not None and label not in seen:
+            seen.add(label)
+            reset = item.get("resets_at")
+            if isinstance(reset, (int, float)) or (isinstance(reset, str) and reset.isascii() and reset.isdigit()):
+                stamp = _common.stamp_seconds(reset)
                 try:
-                    wait = max(60, min(3600, int(err.headers.get("Retry-After") or 600)))
-                except (TypeError, ValueError):
-                    wait = 600
+                    reset = datetime.fromtimestamp(stamp, timezone.utc).isoformat() if stamp else ""
+                except (ValueError, OverflowError, OSError):
+                    reset = ""
+            limits.append({"label": label, "percent": min(100.0, percent),
+                           "resetsAt": text(reset, 40)})
+    return limits
+
+
+def claude_extra(cache_path):
+    """Claude's extra usage this month and plan limits, or None when there's
+    no sign-in."""
+    oauth = _common.claude_oauth()
+    token = oauth.get("accessToken")
+    identity = _common.credential_id(token)
+    if not identity:
+        return None
+
+    omarchy = load_spend(os.path.join(os.path.dirname(state_dir()), "omarchy", "agents", "usage", "claude.json"))
+    if omarchy.get("accounts"):
+        return {"ok": False, "error": "extra usage is unavailable with managed Claude accounts"}
+
+    now = time.time()
+    cached = load_spend(cache_path)
+    retry_at = _common.stamp_seconds(cached.get("retryAt"))
+    if cached.get("credentialId") != identity:
+        cached = {}
+    fetched = _common.stamp_seconds(cached.get("fetchedAt"))
+    expires = _common.stamp_seconds(oauth.get("expiresAt"))
+    if expires and expires <= now:
+        return dict(cached, ok=bool(cached.get("ok")), stale=True, retryAt=retry_at,
+                    credentialId=identity, error="sign-in lapsed; opening Claude Code renews it")
+    if retry_at > now:
+        return cached or {"ok": False, "stale": True, "retryAt": retry_at,
+                          "credentialId": identity, "error": "waiting before retrying Claude usage"}
+    if cached.get("ok") and not cached.get("stale") and not FORCED and 0 <= now - fetched < age_arg("claude-age", CLAUDE_MIN_AGE, CLAUDE_MIN_AGE):
+        return cached
+
+    # Defer even on the first run, when there is no widget cache yet.
+    omarchy_checked = _common.stamp_seconds(omarchy.get("limitsFetchedAt"))
+    if 0 <= now - omarchy_checked < 60:
+        return dict(cached, _deferred=True)
+    wait = CLAUDE_FAILURE_RETRY
+    try:
+        request = urllib.request.Request(CLAUDE_USAGE_URL, headers={
+            "anthropic-beta": "oauth-2025-04-20",
+            "Accept": "application/json", "User-Agent": "omarchy-agent-stats"})
+        request.add_unredirected_header("Authorization", "Bearer " + token)
+        with urllib.request.urlopen(request, timeout=8) as response:
+            payload = _common.read_json(response, 1_000_000)
+        if not isinstance(payload, dict):
+            raise ValueError("invalid Claude usage response")
+        limits = parse_limits(payload)
+        try:
+            result = parse_extra(payload)
+        except ValueError:
+            if not limits:
+                raise
+            result = {}
+        now = time.time()
+        result.update(ok=True, stale=False, fetchedAt=now, limits=limits, limitsAt=now)
+    except urllib.error.HTTPError as err:
+        with err:
+            if err.code == 429:
+                wait = retry_after(err.headers.get("Retry-After") if err.headers else None, time.time())
                 error = "Anthropic asked to wait; retrying at " + time.strftime("%H:%M", time.localtime(time.time() + wait))
-                retry = {"retryAt": time.time() + wait}
             else:
                 error = "refused (%d)" % err.code if err.code in (401, 403) else "HTTP %d" % err.code
-        except (OSError, ValueError, urllib.error.URLError) as err:
-            error = type(err).__name__
-    if cached.get("ok"):
-        stale = dict(cached)
-        stale.update(stale=True, error=error, **retry)
-        return stale
-    return {"ok": False, "error": error, **retry}
+        result = dict(cached, ok=bool(cached.get("ok")), stale=True, error=error, retryAt=time.time() + wait)
+    except (OSError, ValueError, http.client.HTTPException) as err:
+        result = dict(cached, ok=bool(cached.get("ok")), stale=True, error=type(err).__name__, retryAt=time.time() + wait)
+    result["credentialId"] = identity
+    save_spend(cache_path, result)
+    return result
+
+
+def retry_after(value, now):
+    try:
+        return max(60, min(365 * 86400, int(value)))
+    except (TypeError, ValueError):
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            return max(60, int(date.timestamp() - now))
+        except (TypeError, ValueError, OverflowError, OSError):
+            return 600
 
 
 CACHES = {"openrouter": "openrouter-live.json", "claude": "claude-extra.json", "gemini": "gemini.json"}
@@ -531,6 +586,21 @@ def main():
         print("usage: remote.py openrouter|claude|gemini [options]", file=sys.stderr)
         return 2
     path = os.path.join(state_dir(), CACHES[check])
+    # Each bar can have its own timer. Serialize checks per provider so two
+    # timers cannot issue the same request or overwrite each other's cache.
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with open(path + ".lock", "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 75
+            return update_cache(check, path)
+    except OSError:
+        return 1
+
+
+def update_cache(check, path):
     if check == "openrouter":
         result = openrouter_live(path)
     elif check == "claude":
@@ -548,8 +618,8 @@ def main():
     # as it is and exit 75 so the widget tries again shortly.
     if result.pop("_deferred", False):
         return 75
-    result["checkedAt"] = time.time()
-    save_spend(path, result)
+    if result != load_spend(path) and not save_spend(path, result):
+        return 1
     return 0
 
 

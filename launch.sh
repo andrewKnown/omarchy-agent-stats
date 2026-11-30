@@ -19,6 +19,20 @@ if ! command -v "$agent" >/dev/null; then
   exec omarchy-shell omarchy.agents toggle
 fi
 
+# Desktop GUI apps (Grok Bot and the like) are not TUI agents: Omarchy starts
+# them with gtk-launch under uwsm, same as the app launcher / install path.
+case "$agent" in
+  grok-bot)
+    if command -v gtk-launch >/dev/null; then
+      if command -v uwsm-app >/dev/null; then
+        exec uwsm-app -- gtk-launch "${agent}.desktop"
+      fi
+      exec gtk-launch "${agent}.desktop"
+    fi
+    exec "$agent"
+    ;;
+esac
+
 # Cursor CLI builds from late 2026 move their sign-in into the desktop keyring
 # whenever they start inside a desktop session, which Omarchy 4.5 can't read
 # yet (omacom/omarchy#19559). While the sign-in sits in auth.json (signed in

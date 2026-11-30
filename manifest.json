@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.andrewknown.agent-stats",
   "name": "Omarchy Agent Stats",
-  "version": "1.11.1",
+  "version": "1.12.0",
   "author": "andrewKnown",
   "license": "MIT",
   "description": "Per-agent rate-limit meters, prepaid balances (OpenRouter), Claude extra usage, Gemini API usage and today's token total in the bar, built on Omarchy's own Agents usage data. Click an agent to open it in a terminal.",
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "Agent Stats",
-    "description": "Two thin meters per subscription (session over weekly), prepaid balances such as OpenRouter's, Claude extra usage, and today's total tokens, with optional low-usage rings. Bar modes: Full, Compact (icons), Alerts (near-limit only), Summary (one chip). Click an agent to launch it, right click for a menu, middle click to refresh.",
+    "description": "Two thin meters per subscription (session over weekly), prepaid balances such as OpenRouter's, Claude extra usage, and today's total tokens, with optional low-usage rings, exhausted marks (cross/skull), and auth-disconnected warnings. Bar modes: Full, Compact (icons), Alerts (near-limit only), Summary (one chip). Click an agent to launch it, right click for a menu, middle click to refresh.",
     "category": "AI",
     "allowMultiple": false,
     "defaultSection": "right",
@@ -28,6 +28,8 @@
       "activityPulse": false,
       "lowAlert": "Off",
       "lowAlertAt": 10,
+      "exhaustedMark": "Cross",
+      "showAuthMark": true,
       "prepaidText": "Balance",
       "lowBalanceAt": 5,
       "openrouterLive": false,
@@ -142,6 +144,25 @@
         "defaultValue": 10
       },
       {
+        "key": "exhaustedMark",
+        "type": "enum",
+        "label": "Exhausted provider mark",
+        "options": [
+          "Off",
+          "Cross",
+          "Skull"
+        ],
+        "defaultValue": "Cross",
+        "description": "When a provider's plan limit is fully used (and not continuing on extra usage), or a prepaid balance is empty: draw a cross through the badge, a skull on top, or nothing. The mark breathes gently."
+      },
+      {
+        "key": "showAuthMark",
+        "type": "boolean",
+        "label": "Show disconnected mark when unauthorised",
+        "defaultValue": true,
+        "description": "Puts a warning chip on a provider whose Omarchy record or live check says sign-in lapsed, was refused, or a key is missing (Claude/Grok/Antigravity Limits paused, Gemini gcloud auth, OpenRouter key refused, and similar)."
+      },
+      {
         "key": "prepaidText",
         "type": "enum",
         "label": "Prepaid agents show",
@@ -175,7 +196,7 @@
         "type": "boolean",
         "label": "Check Claude extra usage",
         "defaultValue": false,
-        "description": "Asks Anthropic's usage endpoint (the one Claude Code's /usage reads) every 5 minutes for this month's extra usage, using the sign-in Claude Code keeps in ~/.claude/.credentials.json. Shows the spend on hover, and in the bar while a plan limit is used up."
+        "description": "Asks Anthropic's usage endpoint (the one Claude Code's /usage reads) every 5 minutes for this month's extra usage and current plan limits, using the sign-in Claude Code keeps in ~/.claude/.credentials.json. Shows the spend on hover, and in the bar while a plan limit is used up."
       },
       {
         "key": "extraText",

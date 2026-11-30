@@ -70,6 +70,13 @@ Panel {
     return v === "Ring" || v === "Pulse" ? v : "Off"
   }
   readonly property real lowAlertAt: Math.max(1, Math.min(50, Number(setting("lowAlertAt", 10)) || 10))
+  // Mark on a fully used-up provider's badge: a cross, a skull, or nothing.
+  readonly property string exhaustedMark: {
+    var v = String(setting("exhaustedMark", "Cross"))
+    return v === "Skull" || v === "Cross" ? v : "Off"
+  }
+  // Show a disconnected mark when Omarchy / live checks say sign-in or key failed.
+  readonly property bool showAuthMark: setting("showAuthMark", true) !== false
   // The tightest limit (least remaining) of an agent, as remaining percent.
   function remaining(agent) {
     var least = 100
@@ -84,6 +91,18 @@ Panel {
     return !!agent.prepaid && lowBalanceAt > 0 && agent.prepaid.remaining !== null
       && agent.prepaid.remaining !== undefined && Number(agent.prepaid.remaining) <= lowBalanceAt
   }
+  // Fully used up and not carrying on with extra usage / prepaid empty.
+  function exhausted(agent) {
+    if (!agent) return false
+    if (onExtra(agent)) return false
+    if (extraSpent(agent)) return true
+    if (fullLimits(agent).length > 0) return true
+    return !!agent.prepaid && agent.prepaid.remaining !== null
+      && agent.prepaid.remaining !== undefined && Number(agent.prepaid.remaining) <= 0
+  }
+  function authBroken(agent) {
+    return showAuthMark && !!agent && !!agent.auth && agent.auth.ok === false
+  }
   // Near a limit / low balance — drives Alerts mode and Summary, even when
   // the optional ring style is Off.
   function nearLimit(agent) {
@@ -91,8 +110,11 @@ Panel {
     if (onExtra(agent) && extraLeftPct(agent.extra) !== null) return extraLow(agent)
     return limitLow(agent)
   }
-  // Lower = more urgent (Critical sort). Prepaid-low sorts ahead of everyone.
+  // Lower = more urgent (Critical sort). Auth failures and exhausted quotas
+  // sort ahead of everyone; prepaid-low next.
   function urgency(agent) {
+    if (authBroken(agent)) return -3
+    if (exhausted(agent)) return -2
     if (balanceLow(agent)) return -1
     if (onExtra(agent) && extraLeftPct(agent.extra) !== null) return extraLeftPct(agent.extra)
     if (agent.limits && agent.limits.length > 0) return remaining(agent)
@@ -117,7 +139,9 @@ Panel {
   readonly property var barAgents: {
     if (summaryMode) return []
     var list = visibleAgents
-    if (barMode === "Alerts") list = list.filter(function(a) { return nearLimit(a) })
+    if (barMode === "Alerts") return (tick, sortAgents(list.filter(function(a) {
+      return nearLimit(a) || resetCount(a) > 0 || exhausted(a) || authBroken(a)
+    })))
     return sortAgents(list)
   }
   readonly property int alertCount: {
@@ -156,10 +180,20 @@ Panel {
     if (opened && popupKind === "usage") close()
     else openPopup("usage")
   }
+  property bool manualRefreshPending: false
+  function startManualUpdate() {
+    if (!manualRefreshPending || nudger.running || claudeCheck.running) return
+    manualRefreshPending = false
+    claudeAfterUpdate = true
+    nudger.command = ["omarchy-agent-usage-update"]
+    nudger.running = true
+  }
   function refreshNow() {
-    Quickshell.execDetached(["omarchy-shell", "omarchy.agents", "refresh"]); root.runRemoteChecks()
-    refreshLater.restart()
-    root.refresh()
+    manualRefreshPending = true
+    startManualUpdate()
+    openrouterCheck.run(true)
+    geminiCheck.run(true)
+    refresh()
   }
   function activateAgent(agent) {
     var launcher = launchers[agent.id]
@@ -303,7 +337,7 @@ Panel {
   }
   property real todayTokens: 0
   property var todayByAgent: []
-  readonly property int intervalMs: Math.max(15, Number(setting("refreshIntervalSec", 60))) * 1000
+  readonly property int intervalMs: Math.max(15, Math.min(3600, Number(setting("refreshIntervalSec", 60)) || 60)) * 1000
   readonly property real warnAt: Number(setting("warnAt", 80))
 
   readonly property color fg: bar && bar.foreground !== undefined ? bar.foreground : "#e0e0e0"
@@ -312,8 +346,10 @@ Panel {
 
   readonly property string scriptPath: Qt.resolvedUrl("read.py").toString().replace("file://", "")
 
+  property bool readPending: false
   function refresh() {
-    if (!reader.running) reader.running = true
+    if (reader.running) readPending = true
+    else reader.running = true
   }
 
   // Two-letter badges so Claude and Codex don't both read "C"; any other agent
@@ -323,8 +359,14 @@ Panel {
     return badges[agent.id] || String(agent.name).replace(/[^A-Za-z0-9]/g, "").slice(0, 2).toUpperCase()
   }
 
-  function shortLimit(limits) { return limits[0] }
-  function longLimit(limits) { return limits[limits.length - 1] }
+  function meterLimits(agent) {
+    var limits = agent.limits
+    if (agent.id === "claude") {
+      var plan = limits.filter(function(l) { return l.label === "Session (5-hour)" || l.label === "Weekly (7-day)" })
+      if (plan.length > 0) return plan
+    }
+    return limits.length > 1 ? [limits[0], limits[limits.length - 1]] : limits
+  }
 
   function untilText(iso) {
     var t = Date.parse(iso)
@@ -338,6 +380,12 @@ Panel {
 
   Process {
     id: reader
+    onExited: {
+      if (root.readPending) {
+        root.readPending = false
+        Qt.callLater(root.refresh)
+      }
+    }
     command: {
       var cmd = ["python3", "-I", root.scriptPath]
       if (root.openrouterLive) cmd.push("--openrouter-live")
@@ -351,30 +399,19 @@ Panel {
       onStreamFinished: {
         try {
           var parsed = JSON.parse(text)
-          root.agents = parsed && Array.isArray(parsed.agents) ? parsed.agents : []
-          root.todayTokens = parsed && Number(parsed.todayTokens) > 0 ? Number(parsed.todayTokens) : 0
-          root.todayByAgent = parsed && Array.isArray(parsed.todayByAgent) ? parsed.todayByAgent : []
+          if (!parsed || !Array.isArray(parsed.agents) || !Array.isArray(parsed.todayByAgent)) return
+          root.agents = parsed.agents
+          root.todayTokens = Number(parsed.todayTokens) > 0 ? Number(parsed.todayTokens) : 0
+          root.todayByAgent = parsed.todayByAgent
         } catch (e) {
-          root.agents = []
-          root.todayTokens = 0
-          root.todayByAgent = []
+          // Keep the last complete snapshot if a read fails.
         }
       }
     }
   }
 
-  // Update frequency, one setting for every source (best effort):
-  //  Off  - Omarchy's own schedule for limits and tokens; OpenRouter live
-  //         every minute, Claude extra usage every 5 minutes.
-  //  Max  - the shortest interval each provider allows, per provider:
-  //         Claude every 3 minutes (Anthropic refuses faster probes; Omarchy
-  //         keeps the same floor), Claude extra usage every 3, every other
-  //         agent's limits and OpenRouter every minute, and the records
-  //         re-read every 30 seconds.
-  //  3m.. - every source at that interval.
-  // Limits are refreshed by running Omarchy's own updater with --limits-only
-  // for just the agents shown, the cheap refresh its Agents panel does when
-  // opened. Today's token total still follows Omarchy's own full runs.
+  // Off leaves Omarchy's collection schedule alone. Other settings request
+  // full collections for due agents; remote checks keep their provider floors.
   readonly property var frequencies: ["Off", "Max", "3m", "5m", "10m", "15m"]
   readonly property string updateFrequency: {
     var v = String(setting("updateFrequency", "Off"))
@@ -408,15 +445,24 @@ Panel {
     property bool enabled: false
     property int ageSec: 300
     property var args: []
+    readonly property bool running: proc.running
     function run(force) {
       if (!enabled || proc.running) return
-      proc.command = ["python3", "-I", root.remoteScript].concat(check.args).concat(force === true ? ["--force"] : [])
+      if (check === claudeCheck && (nudger.running || root.manualRefreshPending)) {
+        retrySoon.restart()
+        return
+      }
+      proc.command = ["timeout", "180", "python3", "-I", root.remoteScript].concat(check.args).concat(force === true ? ["--force"] : [])
       proc.running = true
     }
     Process {
       id: proc
       // 75: put off to keep clear of Omarchy's own Claude check; retry soon.
-      onExited: function(code) { if (code === 75) retrySoon.restart(); else root.refresh() }
+      onExited: function(code) {
+        if (code === 75) retrySoon.restart()
+        else root.refresh()
+        if (check === claudeCheck) Qt.callLater(root.startManualUpdate)
+      }
     }
     Timer {
       id: retrySoon
@@ -452,13 +498,20 @@ Panel {
     ageSec: root.geminiAgeSec
     args: ["gemini", "--gemini-projects=" + root.geminiProjects, "--gemini-age=" + root.geminiAgeSec]
   }
-  // A refresh someone asked for (middle click, Refresh) skips the freshness wait.
-  function runRemoteChecks() { openrouterCheck.run(true); claudeCheck.run(true); geminiCheck.run(true) }
-
+  property bool claudeAfterUpdate: false
   readonly property int readMs: maxFrequency ? 30000 : intervalMs
   Process {
     id: nudger
-    onExited: root.refresh()
+    onExited: {
+      root.refresh()
+      Qt.callLater(function() {
+        if (root.manualRefreshPending) root.startManualUpdate()
+        else if (root.claudeAfterUpdate) {
+          root.claudeAfterUpdate = false
+          claudeCheck.run(true)
+        }
+      })
+    }
   }
   Timer {
     // Checks every 10 seconds which agents are due, so each keeps its own
@@ -468,7 +521,7 @@ Panel {
     repeat: true
     running: root.nudgeMin > 0
     onTriggered: {
-      if (nudger.running) return
+      if (nudger.running || root.manualRefreshPending) return
       var now = Date.now()
       // A full refresh, not --limits-only: that one reuses the token scan for
       // up to 15 minutes, which left Σ tokens behind the meters.
@@ -482,6 +535,7 @@ Panel {
       }
       for (var i = 0; i < due.length; i++) {
         var id = due[i].id
+        if (id === "claude" && claudeCheck.running) continue
         if (!/^[a-z][a-z0-9-]{0,23}$/.test(id) || (id === "openrouter" && root.openrouterLive) || id === "gemini-api") continue
         var gap = Math.max(root.nudgeMin, root.providerFloorMin[id] || 1) * 60000
         // Due once its full gap has passed since the last check by either this
@@ -504,28 +558,77 @@ Panel {
     onTriggered: root.refresh()
   }
 
-  // Usage record id -> the name omarchy-agent knows that agent by. Agents not
-  // listed here (gateways, prepaid APIs) have no CLI to start, so a click on
-  // them opens the Agents panel instead.
+  // Usage record id -> the command launch.sh starts. TUI agents use the name
+  // omarchy-agent knows (DeepSeek Harness is dsh, MiniMax Code is mcode, Ori is
+  // ori); desktop apps such as grok-bot are gtk-launched. Agents not listed
+  // here (gateways, prepaid APIs) have no CLI to start, so a click opens their
+  // usage page below or the Agents panel.
   readonly property var launchers: ({
-    claude: "claude", codex: "codex", grok: "grok", copilot: "copilot",
-    cursor: "cursor-agent", kimi: "kimi", qwen: "qwen", muse: "muse",
-    hermes: "hermes", devin: "devin", agy: "agy", opencode: "opencode"
+    agy: "agy",
+    claude: "claude",
+    codex: "codex",
+    copilot: "copilot",
+    cursor: "cursor-agent",
+    deepseek: "dsh",
+    devin: "devin",
+    grok: "grok",
+    grokbot: "grok-bot",
+    hermes: "hermes",
+    kimi: "kimi",
+    minimax: "mcode",
+    muse: "muse",
+    opencode: "opencode",
+    openrouter: "ori",
+    qwen: "qwen"
   })
   // Providers with no app or CLI to start open their own usage page instead.
+  // For launchers above, the URL is only the fallback when that command is missing.
   readonly property var webPages: ({
+    deepseek: "https://platform.deepseek.com/usage",
+    fireworks: "https://fireworks.ai/account/usage",
     "gemini-api": "https://aistudio.google.com/usage",
-    openrouter: "https://openrouter.ai/activity",
     grokbot: "https://cursor.com/dashboard",
-    deepseek: "https://platform.deepseek.com/usage"
+    minimax: "https://platform.minimax.io",
+    ollama: "https://ollama.com/settings/keys",
+    openrouter: "https://openrouter.ai/activity",
+    synthetic: "https://synthetic.new",
+    zai: "https://z.ai/manage-apikey/apikey-list"
   })
   function launch(id, launcher) {
     Quickshell.execDetached(["bash", launchScript, launcher, webPages[id] || ""])
   }
   readonly property string launchScript: Qt.resolvedUrl("launch.sh").toString().replace("file://", "")
 
+  function resetCount(agent) {
+    var credits = agent.resetCredits
+    if (!credits) return 0
+    var expiry = Date.parse(credits.nextExpiresAt)
+    return isFinite(expiry) && expiry <= Date.now() ? 0 : credits.available
+  }
+
+  function resetCreditsText(agent, multiline) {
+    var count = resetCount(agent)
+    if (!count) return ""
+    var expiry = untilText(agent.resetCredits.nextExpiresAt)
+    return count + " free reset" + (count === 1 ? "" : "s") + (expiry ? (multiline ? "\nNext expiry in " : " · next expiry in ") + expiry : "")
+  }
+
+  function openResetControls(agent) {
+    close()
+    if (agent.id === "codex") activateAgent(agent)
+    else if (agent.id === "claude") Quickshell.execDetached(["xdg-open", "https://claude.ai/settings/usage"])
+  }
+
   function agentTooltip(a) {
     var lines = [a.name + (a.stale ? " (stale)" : "")]
+    if (authBroken(a)) {
+      lines.push("Disconnected: " + (a.auth.status || "sign-in needed"))
+      if (a.auth.help) lines.push(a.auth.help)
+    }
+    if (exhausted(a))
+      lines.push(exhaustedMark === "Skull" ? "Exhausted ☠" : exhaustedMark === "Cross" ? "Exhausted ✕" : "Exhausted")
+    var credits = resetCreditsText(a)
+    if (credits) lines.push(credits + " · right-click for reset controls")
     var p = a.prepaid
     if (p) {
       lines.push("Balance: " + money(p.remaining, p.currency) + (p.funded ? " of " + money(p.funded, p.currency) + " bought" : ""))
@@ -587,6 +690,7 @@ Panel {
       lines.push(onExtra(a) ? "Plan limit reached: on extra usage" + (until ? " until " + until : "")
         : "Plan limit reached" + (until ? ": blocked until " + until : ""))
     }
+    if (a.staleNote) lines.push(a.staleNote)
     for (var j = 0; j < a.limits.length; j++) {
       var l = a.limits[j]
       var reset = untilText(l.resetsAt)
@@ -613,7 +717,9 @@ Panel {
   function formatPercent(n) {
     var p = Number(n)
     if (isNaN(p) || p <= 0) return "0"
+    if (p < 0.1) return "<0.1"
     if (p < 1) return p.toFixed(1)
+    if (p > 99 && p < 100) return "99+"
     return String(Math.round(p))
   }
 
@@ -632,6 +738,10 @@ Panel {
       ? (alertCount + " provider" + (alertCount === 1 ? "" : "s") + " near a limit")
       : "All shown providers look fine"]
     if (alertCount > 0) lines.push("Tightest remaining: " + formatPercent(worstRemaining) + "%")
+    for (var i = 0; i < visibleAgents.length; i++) {
+      var credits = resetCreditsText(visibleAgents[i])
+      if (credits) lines.push(visibleAgents[i].name + " · " + credits)
+    }
     lines.push("Layout: " + barMode + " · Sort: " + sortOrder)
     lines.push("")
     lines.push("Click: usage list · Right: menu · Middle: refresh")
@@ -646,12 +756,6 @@ Panel {
     repeat: true
     running: true
     onTriggered: root.tick++
-  }
-
-  Timer {
-    id: refreshLater
-    interval: 8000
-    onTriggered: root.refresh()
   }
 
   visible: visibleAgents.length > 0 || todayTokens > 0 || summaryMode
@@ -753,8 +857,6 @@ Panel {
       Item {
         id: agentItem
         required property var modelData
-        readonly property var shortWin: root.shortLimit(modelData.limits)
-        readonly property var longWin: root.longLimit(modelData.limits)
         implicitWidth: root.vertical ? root.barSize : meters.implicitWidth + (root.iconsOnly ? 6 : 10)
         implicitHeight: root.vertical ? meters.implicitHeight + 8 : root.barSize
 
@@ -796,6 +898,8 @@ Panel {
             id: badgeBox
             readonly property bool busy: root.activityPulse && root.busyIds.indexOf(agentItem.modelData.id) !== -1
             readonly property bool showLogo: root.useLogos && logo.status === Image.Ready
+            readonly property bool exhaustedShown: root.exhausted(agentItem.modelData) && root.exhaustedMark !== "Off"
+            readonly property bool authShown: root.authBroken(agentItem.modelData)
             anchors.verticalCenter: parent.verticalCenter
             implicitWidth: showLogo ? 14 : letters.implicitWidth
             implicitHeight: Math.max(14, letters.implicitHeight)
@@ -812,6 +916,7 @@ Panel {
               asynchronous: true
               visible: badgeBox.showLogo
               source: root.useLogos ? root.logoUrl(agentItem.modelData.id) : ""
+              opacity: badgeBox.exhaustedShown ? 0.45 : 1
             }
 
             Text {
@@ -824,15 +929,90 @@ Panel {
               font.family: root.font
               font.pixelSize: 11
               font.bold: true
+              opacity: badgeBox.exhaustedShown ? 0.45 : 1
             }
 
             // A slow breathe while the agent is working.
             SequentialAnimation on opacity {
-              running: badgeBox.busy
+              running: badgeBox.busy && !badgeBox.exhaustedShown && !badgeBox.authShown
               loops: Animation.Infinite
               alwaysRunToEnd: true
-              NumberAnimation { to: 0.35; duration: 900; easing.type: Easing.InOutSine }
-              NumberAnimation { to: 1.0; duration: 900; easing.type: Easing.InOutSine }
+              NumberAnimation { to: 0.35; duration: Style.duration(900); easing.type: Easing.InOutSine }
+              NumberAnimation { to: 1.0; duration: Style.duration(900); easing.type: Easing.InOutSine }
+            }
+
+            // Exhausted: a cross through the badge, or a skull on top.
+            Item {
+              id: exhaustedOverlay
+              anchors.fill: parent
+              visible: badgeBox.exhaustedShown
+              opacity: 1
+              z: 2
+
+              // Cross: two bars through the logo/letters.
+              Item {
+                anchors.fill: parent
+                visible: root.exhaustedMark === "Cross"
+                Rectangle {
+                  anchors.centerIn: parent
+                  width: Math.max(parent.width, parent.height) * 1.25
+                  height: 2
+                  radius: 1
+                  color: root.hot
+                  rotation: 45
+                }
+                Rectangle {
+                  anchors.centerIn: parent
+                  width: Math.max(parent.width, parent.height) * 1.25
+                  height: 2
+                  radius: 1
+                  color: root.hot
+                  rotation: -45
+                }
+              }
+
+              Text {
+                anchors.centerIn: parent
+                visible: root.exhaustedMark === "Skull"
+                textFormat: Text.PlainText
+                text: "☠"
+                color: root.hot
+                font.pixelSize: 13
+                style: Text.Outline
+                styleColor: Qt.rgba(0, 0, 0, 0.55)
+              }
+
+              SequentialAnimation on opacity {
+                running: exhaustedOverlay.visible
+                loops: Animation.Infinite
+                alwaysRunToEnd: true
+                NumberAnimation { to: 0.45; duration: Style.duration(900); easing.type: Easing.InOutSine }
+                NumberAnimation { to: 1.0; duration: Style.duration(900); easing.type: Easing.InOutSine }
+              }
+            }
+
+            // Disconnected / unauthorised: a small warning chip on the badge.
+            Text {
+              id: authOverlay
+              anchors.right: parent.right
+              anchors.bottom: parent.bottom
+              anchors.margins: -3
+              visible: badgeBox.authShown
+              z: 3
+              textFormat: Text.PlainText
+              text: "⚠"
+              color: root.hot
+              font.pixelSize: 9
+              style: Text.Outline
+              styleColor: Qt.rgba(0, 0, 0, 0.55)
+
+              SequentialAnimation on opacity {
+                running: authOverlay.visible
+                loops: Animation.Infinite
+                alwaysRunToEnd: true
+                NumberAnimation { to: 0.4; duration: Style.duration(1200); easing.type: Easing.InOutSine }
+                NumberAnimation { to: 1.0; duration: Style.duration(1200); easing.type: Easing.InOutSine }
+              }
             }
           }
 
@@ -842,8 +1022,7 @@ Panel {
             visible: !root.iconsOnly && agentItem.modelData.limits.length > 0
 
             Repeater {
-              model: agentItem.modelData.limits.length > 1 ? [agentItem.shortWin, agentItem.longWin]
-                : agentItem.modelData.limits.length === 1 ? [agentItem.shortWin] : []
+              model: root.meterLimits(agentItem.modelData)
 
               Rectangle {
                 required property var modelData
@@ -860,6 +1039,16 @@ Panel {
                 }
               }
             }
+          }
+
+          Text {
+            readonly property int count: (root.tick, root.resetCount(agentItem.modelData))
+            visible: count > 0
+            anchors.verticalCenter: parent.verticalCenter
+            text: "↻" + count
+            color: root.fg
+            font.family: root.font
+            font.pixelSize: 10
           }
 
           // Prepaid balance, or spend today / this month (prepaidText).
@@ -936,7 +1125,7 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: menu.loadedContent
-    contentWidth: menu.fittedContentWidth(root.popupKind === "usage" ? Style.space(300) : Style.space(260))
+    contentWidth: menu.fittedContentWidth(root.popupKind === "usage" ? Style.space(300) : Style.space(288))
     contentHeight: menu.fittedContentHeight(menu.loadedContentHeight, root.popupKind === "usage" ? Style.space(420) : Style.space(640))
 
     content: PanelKeyCatcher {
@@ -944,129 +1133,159 @@ Panel {
       implicitHeight: root.popupKind === "usage" ? usageColumn.implicitHeight : menuColumn.implicitHeight
       onCloseRequested: root.close()
 
-      Column {
-        id: menuColumn
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        spacing: Style.space(14)
+      Flickable {
+        id: menuFlick
+        anchors.fill: parent
         visible: root.popupKind === "menu"
-        width: parent.width
+        contentWidth: width
+        contentHeight: menuColumn.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        flickableDirection: Flickable.VerticalFlick
+        interactive: contentHeight > height
 
-        MenuChoice {
-          title: "Bar layout"
-          options: root.barModes
-          current: root.barMode
-          onChosen: function(value) { root.saveSetting("barMode", value, false) }
-        }
-
-        MenuChoice {
-          title: "Sort"
-          options: root.sortOrders
-          current: root.sortOrder
-          onChosen: function(value) { root.saveSetting("sortOrder", value, false) }
-        }
-
-        MenuChoice {
-          title: "Today total (Σ)"
-          options: ["On", "Off"]
-          current: root.showTodayTotal ? "On" : "Off"
-          onChosen: function(value) { root.saveSetting("showTodayTotal", value === "On", true) }
-        }
-
-        MenuChoice {
-          title: "Agent badge"
-          options: ["Letters", "Logos"]
-          current: root.useLogos ? "Logos" : "Letters"
-          onChosen: function(value) { root.saveSetting("badgeStyle", value, false) }
-        }
-
-        MenuChoice {
-          title: "Update frequency"
-          options: root.frequencies
-          current: root.updateFrequency
-          onChosen: function(value) { root.saveSetting("updateFrequency", value, false) }
-        }
-
-        // Which providers appear in the bar; lit = shown.
         Column {
-          width: parent.width
-          spacing: Style.space(8)
-          visible: root.agents.length > 0
+          id: menuColumn
+          width: menuFlick.width
+          spacing: Style.space(10)
 
-          PanelSectionHeader {
-            text: "Show in bar"
-            foreground: root.fg
-            fontFamily: root.font
+          ResetActions { width: parent.width }
+
+          MenuChoice {
+            title: "Bar layout"
+            options: root.barModes
+            current: root.barMode
+            onChosen: function(value) { root.saveSetting("barMode", value, false) }
           }
 
-          Flow {
+          MenuChoice {
+            title: "Sort"
+            options: root.sortOrders
+            current: root.sortOrder
+            onChosen: function(value) { root.saveSetting("sortOrder", value, false) }
+          }
+
+          MenuChoice {
+            title: "Exhausted mark"
+            options: ["Off", "Cross", "Skull"]
+            current: root.exhaustedMark
+            onChosen: function(value) { root.saveSetting("exhaustedMark", value, false) }
+          }
+
+          MenuChoice {
+            title: "Auth warning"
+            options: ["On", "Off"]
+            current: root.showAuthMark ? "On" : "Off"
+            onChosen: function(value) { root.saveSetting("showAuthMark", value === "On", true) }
+          }
+
+          MenuChoice {
+            title: "Today total (Σ)"
+            options: ["On", "Off"]
+            current: root.showTodayTotal ? "On" : "Off"
+            onChosen: function(value) { root.saveSetting("showTodayTotal", value === "On", true) }
+          }
+
+          MenuChoice {
+            title: "Agent badge"
+            options: ["Letters", "Logos"]
+            current: root.useLogos ? "Logos" : "Letters"
+            onChosen: function(value) { root.saveSetting("badgeStyle", value, false) }
+          }
+
+          MenuChoice {
+            title: "Update frequency"
+            options: root.frequencies
+            current: root.updateFrequency
+            onChosen: function(value) { root.saveSetting("updateFrequency", value, false) }
+          }
+
+          // Which providers appear in the bar; lit = shown.
+          Column {
             width: parent.width
-            spacing: Style.space(6)
+            spacing: Style.space(8)
+            visible: root.agents.length > 0
 
-            Repeater {
-              model: root.agents
+            PanelSectionHeader {
+              text: "Show in bar"
+              foreground: root.fg
+              fontFamily: root.font
+            }
 
-              Button {
-                required property var modelData
-                readonly property bool shown: root.hiddenAgents.indexOf(String(modelData.id)) === -1
-                width: (parent.width - Style.space(6) * 3) / 4
-                text: root.badge(modelData)
-                fontSize: Style.font.bodySmall
-                foreground: root.fg
-                fontFamily: root.font
-                bordered: true
-                active: shown
-                onClicked: root.setHidden(String(modelData.id), shown)
+            Flow {
+              width: parent.width
+              spacing: Style.space(6)
+
+              Repeater {
+                model: root.agents
+
+                Button {
+                  required property var modelData
+                  readonly property bool shown: root.hiddenAgents.indexOf(String(modelData.id)) === -1
+                  width: (parent.width - Style.space(6) * 3) / 4
+                  text: root.badge(modelData)
+                  fontSize: Style.font.bodySmall
+                  foreground: root.fg
+                  fontFamily: root.font
+                  bordered: true
+                  active: shown
+                  onClicked: root.setHidden(String(modelData.id), shown)
+                }
               }
             }
           }
-        }
 
-        Button {
-          width: parent.width
-          text: "Usage…"
-          fontSize: Style.font.bodySmall
-          foreground: root.fg
-          fontFamily: root.font
-          bordered: true
-          onClicked: root.openPopup("usage")
-        }
+          Row {
+            id: footerRow
+            width: parent.width
+            spacing: Style.space(6)
 
-        Button {
-          width: parent.width
-          text: "Settings & providers…"
-          fontSize: Style.font.bodySmall
-          foreground: root.fg
-          fontFamily: root.font
-          bordered: true
-          onClicked: { root.close(); root.openProviders() }
-        }
+            Button {
+              width: (footerRow.width - footerRow.spacing) / 2
+              text: "Usage…"
+              fontSize: Style.font.bodySmall
+              foreground: root.fg
+              fontFamily: root.font
+              bordered: true
+              onClicked: root.openPopup("usage")
+            }
 
-        Row {
-          id: actionRow
-          width: parent.width
-          spacing: Style.space(6)
-          readonly property real cellWidth: (width - spacing) / 2
-
-          Button {
-            width: actionRow.cellWidth
-            text: "Agents panel"
-            fontSize: Style.font.bodySmall
-            foreground: root.fg
-            fontFamily: root.font
-            bordered: true
-            onClicked: { root.close(); root.openPanel() }
+            Button {
+              width: (footerRow.width - footerRow.spacing) / 2
+              text: "Settings…"
+              fontSize: Style.font.bodySmall
+              foreground: root.fg
+              fontFamily: root.font
+              bordered: true
+              onClicked: { root.close(); root.openProviders() }
+            }
           }
 
-          Button {
-            width: actionRow.cellWidth
-            text: "Refresh"
-            fontSize: Style.font.bodySmall
-            foreground: root.fg
-            fontFamily: root.font
-            bordered: true
-            onClicked: root.refreshNow()
+          Row {
+            id: actionRow
+            width: parent.width
+            spacing: Style.space(6)
+            readonly property real cellWidth: (width - spacing) / 2
+
+            Button {
+              width: actionRow.cellWidth
+              text: "Agents panel"
+              fontSize: Style.font.bodySmall
+              foreground: root.fg
+              fontFamily: root.font
+              bordered: true
+              onClicked: { root.close(); root.openPanel() }
+            }
+
+            Button {
+              width: actionRow.cellWidth
+              text: "Refresh"
+              fontSize: Style.font.bodySmall
+              foreground: root.fg
+              fontFamily: root.font
+              bordered: true
+              onClicked: root.refreshNow()
+            }
           }
         }
       }
@@ -1124,13 +1343,15 @@ Panel {
             width: parent.width
             visible: root.usageAgents.length === 0
             textFormat: Text.PlainText
-            text: "No providers to show. Sign in via Settings & providers, or unhide them under Show in bar."
+            text: "No providers to show. Sign in via Settings, or unhide them under Show in bar."
             wrapMode: Text.WordWrap
             color: root.fg
             opacity: 0.7
             font.family: root.font
             font.pixelSize: Style.font.bodySmall
           }
+
+          ResetActions { width: parent.width }
 
           Repeater {
             model: root.usageAgents
@@ -1161,6 +1382,8 @@ Panel {
                   height: 16
                   anchors.verticalCenter: parent.verticalCenter
                   readonly property bool showLogo: root.useLogos && usageLogo.status === Image.Ready
+                  readonly property bool exhaustedShown: root.exhausted(usageRow.modelData) && root.exhaustedMark !== "Off"
+                  readonly property bool authShown: root.authBroken(usageRow.modelData)
                   Image {
                     id: usageLogo
                     anchors.fill: parent
@@ -1168,6 +1391,7 @@ Panel {
                     source: root.useLogos ? root.logoUrl(usageRow.modelData.id) : ""
                     fillMode: Image.PreserveAspectFit
                     asynchronous: true
+                    opacity: parent.exhaustedShown ? 0.45 : 1
                   }
                   Text {
                     anchors.centerIn: parent
@@ -1178,6 +1402,51 @@ Panel {
                     font.family: root.font
                     font.pixelSize: 11
                     font.bold: true
+                    opacity: parent.exhaustedShown ? 0.45 : 1
+                  }
+                  Item {
+                    anchors.fill: parent
+                    visible: parent.exhaustedShown
+                    z: 2
+                    Item {
+                      anchors.fill: parent
+                      visible: root.exhaustedMark === "Cross"
+                      Rectangle {
+                        anchors.centerIn: parent
+                        width: Math.max(parent.width, parent.height) * 1.25
+                        height: 2
+                        radius: 1
+                        color: root.hot
+                        rotation: 45
+                      }
+                      Rectangle {
+                        anchors.centerIn: parent
+                        width: Math.max(parent.width, parent.height) * 1.25
+                        height: 2
+                        radius: 1
+                        color: root.hot
+                        rotation: -45
+                      }
+                    }
+                    Text {
+                      anchors.centerIn: parent
+                      visible: root.exhaustedMark === "Skull"
+                      textFormat: Text.PlainText
+                      text: "☠"
+                      color: root.hot
+                      font.pixelSize: 13
+                    }
+                  }
+                  Text {
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.margins: -3
+                    visible: parent.authShown
+                    z: 3
+                    textFormat: Text.PlainText
+                    text: "⚠"
+                    color: root.hot
+                    font.pixelSize: 9
                   }
                 }
 
@@ -1201,13 +1470,16 @@ Panel {
                     textFormat: Text.PlainText
                     text: {
                       var a = usageRow.modelData
+                      if (root.authBroken(a)) return a.auth.status || "Disconnected"
+                      if (root.exhausted(a)) return "Exhausted"
                       if (a.prepaid) return root.prepaidLabel(a.prepaid)
                       if (root.showExtra(a)) return root.extraLabel(a.extra)
                       if (a.gemini) return root.formatTokens(a.gemini.tokens)
                       if (a.limits.length > 0) return root.formatPercent(root.remaining(a)) + "% left"
                       return a.stale ? "stale" : ""
                     }
-                    color: root.nearLimit(usageRow.modelData) ? root.hot : root.fg
+                    color: (root.nearLimit(usageRow.modelData) || root.authBroken(usageRow.modelData)
+                      || root.exhausted(usageRow.modelData)) ? root.hot : root.fg
                     opacity: 0.85
                     font.family: root.font
                     font.pixelSize: 10
@@ -1220,12 +1492,7 @@ Panel {
                   visible: usageRow.modelData.limits.length > 0
 
                   Repeater {
-                    model: {
-                      var limits = usageRow.modelData.limits
-                      if (limits.length > 1) return [root.shortLimit(limits), root.longLimit(limits)]
-                      if (limits.length === 1) return [root.shortLimit(limits)]
-                      return []
-                    }
+                    model: root.meterLimits(usageRow.modelData)
 
                     Rectangle {
                       required property var modelData
@@ -1264,6 +1531,53 @@ Panel {
     }
   }
 
+  component ResetActions: Column {
+    id: actions
+    readonly property var providers: (root.tick, root.usageAgents.filter(function(agent) {
+      return root.resetCount(agent) > 0
+    }))
+    visible: providers.length > 0
+    spacing: Style.space(6)
+
+    PanelSectionHeader {
+      text: "Usage resets"
+      foreground: root.fg
+      fontFamily: root.font
+    }
+
+    Repeater {
+      model: actions.providers
+
+      Column {
+        id: resetProvider
+        required property var modelData
+        width: actions.width
+        spacing: Style.space(4)
+
+        Text {
+          width: parent.width
+          textFormat: Text.PlainText
+          wrapMode: Text.WordWrap
+          text: resetProvider.modelData.name + " · " + (root.tick, root.resetCreditsText(resetProvider.modelData, true))
+          color: root.fg
+          font.family: root.font
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        Button {
+          width: parent.width
+          visible: resetProvider.modelData.id === "codex" || resetProvider.modelData.id === "claude"
+          text: resetProvider.modelData.id === "codex" ? "Redeem in Codex (/usage)…" : "Open Claude Usage…"
+          fontSize: Style.font.bodySmall
+          foreground: root.fg
+          fontFamily: root.font
+          bordered: true
+          onClicked: root.openResetControls(resetProvider.modelData)
+        }
+      }
+    }
+  }
+
   // A titled row of mutually exclusive buttons; the current one is lit.
   component MenuChoice: Column {
     id: choice
@@ -1273,7 +1587,7 @@ Panel {
     signal chosen(string value)
 
     width: parent ? parent.width : 0
-    spacing: Style.space(8)
+    spacing: Style.space(6)
 
     PanelSectionHeader {
       text: choice.title

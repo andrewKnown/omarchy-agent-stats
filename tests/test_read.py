@@ -1,7 +1,9 @@
 """read.py: Omarchy's records and the cached network results into bar data."""
+import json
+import os
 import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from helpers import Sandbox, load, no_network, run_read
 
@@ -53,6 +55,39 @@ class Records(unittest.TestCase):
             out = run_read()
         self.assertEqual([a["id"] for a in out["agents"]], ["claude", "codex"])
         self.assertEqual([l["percent"] for l in out["agents"][0]["limits"]], [60.0, 100.0])
+
+    def test_old_daily_totals_and_invalid_records_cannot_pollute_summary(self):
+        with Sandbox() as box:
+            yesterday = (datetime.now().astimezone() - timedelta(days=1)).isoformat()
+            box.write_record("codex", {"updatedAt": yesterday, "todayTotalTokens": 400})
+            box.write_record("claude", {"todayTotalTokens": float("inf")})
+            box.write_record("muse", {"id": "codex", "todayTotalTokens": 300})
+            box.write_record("grok", {"todayTotalTokens": 10, "limits": [
+                {"percent": True}, {"percent": float("nan")}, {"percent": 0.25}]})
+            out = run_read()
+        self.assertEqual(out["todayTokens"], 10)
+        self.assertEqual([l["percent"] for l in out["agents"][0]["limits"]], [25])
+
+    def test_oversized_record_is_ignored_even_if_prefix_is_valid(self):
+        with Sandbox() as box:
+            box.write_record("codex", {"todayTotalTokens": 20})
+            with open(os.path.join(box.usage, "codex.json"), "a") as fh:
+                fh.write(" " * 2_000_000)
+            self.assertEqual(run_read()["todayTokens"], 0)
+
+    def test_reset_credits_keep_agent_visible_without_limits(self):
+        credits = {"available": 2, "nextExpiresAt": "2026-12-12T20:45:51+00:00"}
+        with Sandbox() as box:
+            box.write_record("new-provider", {"resetCredits": dict(credits, privateDetail="omitted")})
+            agent = run_read()["agents"][0]
+        self.assertEqual(agent["resetCredits"], credits)
+        self.assertEqual(agent["limits"], [])
+
+    def test_stale_and_invalid_reset_counts_are_ignored(self):
+        with Sandbox() as box:
+            box.write_record("codex", {"limitsStale": True, "resetCredits": {"available": 2}})
+            box.write_record("claude", {"resetCredits": {"available": True}})
+            self.assertEqual(run_read()["agents"], [])
 
     def test_alphabetical_by_name(self):
         with Sandbox() as box:
@@ -146,6 +181,126 @@ class Caches(unittest.TestCase):
             out = run_read("--openrouter-live")
         self.assertEqual(out["agents"][0]["liveError"], "no OpenRouter key found")
         self.assertEqual(out["agents"][0]["prepaid"]["remaining"], 3.2)
+        self.assertEqual(out["agents"][0]["auth"]["ok"], False)
+
+    def test_limits_paused_is_auth_broken(self):
+        with Sandbox() as box:
+            box.write_record("grok", {
+                "limits": [{"label": "Weekly", "percent": 1.0, "resetsAt": "2099-01-01T00:00:00+00:00"}],
+                "usageStatusText": "Limits paused",
+                "authHelpText": "Grok's access token has lapsed — start Grok to refresh it.",
+            })
+            agent = run_read()["agents"][0]
+        self.assertEqual(agent["auth"], {
+            "ok": False, "status": "Limits paused",
+            "help": "Grok's access token has lapsed — start Grok to refresh it.",
+        })
+
+    def test_healthy_provider_has_no_auth_field(self):
+        with Sandbox() as box:
+            box.write_record("codex", {"limits": [{"label": "5h", "percent": 0.2}]})
+            self.assertNotIn("auth", run_read()["agents"][0])
+
+    def test_gemini_gcloud_auth_error_is_auth_broken(self):
+        with Sandbox() as box:
+            box.write_cache("gemini.json", {
+                "ok": False, "error": "Google sign-in expired: run gcloud auth login",
+                "checkedAt": time.time(),
+            })
+            agent = run_read("--gemini-projects=proj-abcdef")["agents"][0]
+        self.assertEqual(agent["id"], "gemini-api")
+        self.assertEqual(agent["auth"]["ok"], False)
+        self.assertIn("gcloud auth login", agent["auth"]["help"])
+
+    def test_gemini_rate_limit_is_not_auth(self):
+        with Sandbox() as box:
+            box.write_cache("gemini.json", {
+                "ok": True, "stale": True, "error": "proj-abcdef: HTTP 429",
+                "projects": ["proj-abcdef"], "day": datetime.now().date().isoformat(),
+                "requests": 1, "errors": 0, "models": {}, "perProject": [],
+                "checkedAt": time.time(),
+            })
+            agent = run_read("--gemini-projects=proj-abcdef")["agents"][0]
+        self.assertIn("gemini", agent)
+        self.assertNotIn("auth", agent)
+
+
+class ClaudeLimits(unittest.TestCase):
+    STALE = {"limitsStale": True, "usageStatusText": "Sign-in expired",
+             "limits": [{"label": "Session (5-hour)", "percent": 0.0, "resetsAt": ""},
+                        {"label": "Weekly (7-day)", "percent": 0.18, "resetsAt": "2099-01-01T00:00:00+00:00"}]}
+
+    def run_with(self, cache=None, **record):
+        with Sandbox() as box:
+            box.write_record("claude", {**self.STALE, "limitsFetchedAt": (time.time() - 43200) * 1000, **record})
+            if cache is not None:
+                box.write_cache("claude-extra.json", {"ok": True, "used": 1, "limit": 60, "enabled": True,
+                                                      "checkedAt": time.time(), **cache})
+            return run_read("--claude-extra")["agents"][0]
+
+    def live(self, age=30):
+        return {"limitsAt": time.time() - age, "limits": [
+            {"label": "Session (5-hour)", "percent": 50.0, "resetsAt": "2099-01-01T00:00:00+00:00"},
+            {"label": "Weekly (7-day)", "percent": 27.0, "resetsAt": "2099-01-01T00:00:00+00:00"}]}
+
+    def test_a_guessed_zero_is_not_shown(self):
+        agent = self.run_with()
+        self.assertEqual([x["label"] for x in agent["limits"]], ["Weekly (7-day)"])
+        self.assertIn("Sign-in expired: limits as of", agent["staleNote"])
+
+    def test_stays_listed_when_every_window_is_unknown(self):
+        agent = self.run_with(limits=[{"label": "Session (5-hour)", "percent": 0.0, "resetsAt": ""}])
+        self.assertEqual((agent["id"], agent["limits"]), ("claude", []))
+
+    def test_newer_check_replaces_stale_limits(self):
+        agent = self.run_with(self.live())
+        self.assertEqual([x["percent"] for x in agent["limits"]], [50.0, 27.0])
+        self.assertFalse(agent["stale"])
+        self.assertNotIn("staleNote", agent)
+
+    def test_old_check_or_second_account_is_ignored(self):
+        for agent in (self.run_with(self.live(age=1000)),
+                      self.run_with(self.live(), accounts=[{"id": "a"}])):
+            self.assertEqual([x["percent"] for x in agent["limits"]], [18.0])
+            self.assertTrue(agent["stale"])
+
+    def test_elapsed_window_is_removed_even_with_a_previously_fresh_record(self):
+        agent = self.run_with(limitsStale=False, limits=[
+            {"label": "Session (5-hour)", "percent": 0.9, "resetsAt": "2000-01-01T00:00:00Z"},
+            {"label": "Weekly (7-day)", "percent": 0.1, "resetsAt": "2099-01-01T00:00:00Z"}])
+        self.assertEqual([l["percent"] for l in agent["limits"]], [10])
+        self.assertTrue(agent["stale"])
+
+    def test_nearly_full_windows_stay_below_the_blocked_threshold(self):
+        agent = self.run_with(limitsStale=False, limits=[
+            {"label": "Session (5-hour)", "percent": 0.9996, "resetsAt": "2099-01-01T00:00:00Z"}])
+        self.assertAlmostEqual(agent["limits"][0]["percent"], 99.96)
+
+    def test_failed_newer_check_cannot_make_old_limits_look_live(self):
+        agent = self.run_with({**self.live(), "stale": True, "error": "TimeoutError"})
+        self.assertTrue(agent["stale"])
+        self.assertEqual(agent["staleNote"], "TimeoutError")
+
+    def test_success_time_wins_over_recent_cache_read_time(self):
+        agent = self.run_with({"fetchedAt": time.time() - 1800})
+        self.assertTrue(agent["extra"]["stale"])
+
+    def test_previous_sign_in_cannot_overlay_limits_or_spend(self):
+        with Sandbox() as box:
+            box.write_record("claude", self.STALE)
+            config = os.environ["CLAUDE_CONFIG_DIR"]
+            os.makedirs(config)
+            with open(os.path.join(config, ".credentials.json"), "w") as fh:
+                json.dump({"claudeAiOauth": {"accessToken": "current-test-token"}}, fh)
+            box.write_cache("claude-extra.json", {"credentialId": "old-test-fingerprint", "ok": True,
+                                                   "used": 10, "fetchedAt": time.time(), **self.live()})
+            agent = run_read("--claude-extra")["agents"][0]
+        self.assertNotIn("extra", agent)
+        self.assertEqual([l["percent"] for l in agent["limits"]], [18])
+
+    def test_newer_omarchy_record_wins(self):
+        agent = self.run_with(self.live(age=300), limitsStale=False, limitsFetchedAt=time.time() * 1000)
+        self.assertEqual([x["percent"] for x in agent["limits"]], [0.0, 18.0])
 
 
 if __name__ == "__main__":

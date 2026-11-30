@@ -1,4 +1,5 @@
 """remote.py: the network checks, against simulated providers."""
+import fcntl
 import io
 import json
 import os
@@ -6,6 +7,7 @@ import time
 import unittest
 import urllib.error
 from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from unittest import mock
 
 from helpers import Sandbox, load
@@ -27,9 +29,9 @@ class ClaudeExtra(unittest.TestCase):
                         "decimal_places": 2, "currency": "USD", "spend_limit_reached": False},
     }
 
-    def sign_in(self, expires_ms=None):
+    def sign_in(self, expires_ms=None, token="test-token"):
         os.makedirs(os.environ["CLAUDE_CONFIG_DIR"], exist_ok=True)
-        oauth = {"accessToken": "test-token"}
+        oauth = {"accessToken": token}
         if expires_ms is not None:
             oauth["expiresAt"] = expires_ms
         with open(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], ".credentials.json"), "w") as fh:
@@ -42,6 +44,17 @@ class ClaudeExtra(unittest.TestCase):
         self.assertEqual(r.parse_extra(only_extra)["limit"], 60.0)
         with self.assertRaises(ValueError):
             r.parse_extra({})
+
+    def test_parse_limits(self):
+        limits = remote().parse_limits({
+            "five_hour": {"utilization": 50.0, "resets_at": "2026-11-29T16:20:00+00:00"},
+            "seven_day": {"utilization": 0.6, "resets_at": None},
+            "limits": [{"kind": "weekly_scoped", "percent": 12, "scope": {"model": {"display_name": "Fable"}}},
+                       {"kind": "session", "percent": 9, "scope": None}],
+        })
+        self.assertEqual([(x["label"], x["percent"]) for x in limits],
+                         [("Session (5-hour)", 50.0), ("Weekly (7-day)", 0.6), ("Fable Weekly", 12.0)])
+        self.assertEqual(remote().parse_limits({"five_hour": "nonsense"}), [])
 
     def test_no_sign_in_is_none(self):
         with Sandbox():
@@ -111,6 +124,74 @@ class ClaudeExtra(unittest.TestCase):
             opener.assert_not_called()
             self.assertTrue(result.get("_deferred"))
 
+    def test_first_check_defers_after_omarchy_success(self):
+        with Sandbox() as box:
+            self.sign_in()
+            box.write_record("claude", {"limitsFetchedAt": time.time() * 1000})
+            r = remote()
+            with mock.patch.object(r.urllib.request, "urlopen") as opener:
+                result = r.claude_extra(os.path.join(box.plugin_state, "claude-extra.json"))
+            self.assertTrue(result["_deferred"])
+            opener.assert_not_called()
+
+    def test_managed_accounts_do_not_probe_default_credentials(self):
+        with Sandbox() as box:
+            self.sign_in()
+            box.write_record("claude", {"accounts": [{"id": "other", "active": True}]})
+            r = remote()
+            with mock.patch.object(r.urllib.request, "urlopen") as opener:
+                result = r.claude_extra(os.path.join(box.plugin_state, "claude-extra.json"))
+            self.assertFalse(result["ok"])
+            opener.assert_not_called()
+
+    def test_rotated_token_does_not_reuse_a_previous_result(self):
+        with Sandbox() as box:
+            self.sign_in()
+            r = remote()
+            cache = os.path.join(box.plugin_state, "claude-extra.json")
+            r.save_spend(cache, {"ok": True, "used": 1, "fetchedAt": time.time(),
+                                 "credentialId": r._common.credential_id("test-token")})
+            self.sign_in(token="new-test-token")
+            with mock.patch.object(r.urllib.request, "urlopen", side_effect=TimeoutError) as opener:
+                result = r.claude_extra(cache)
+            self.assertFalse(result["ok"])
+            self.assertNotIn("used", result)
+            self.assertEqual(opener.call_args.args[0].unredirected_hdrs["Authorization"], "Bearer new-test-token")
+            self.assertNotIn("Authorization", opener.call_args.args[0].headers)
+
+    def test_timeout_preserves_data_and_suppresses_immediate_retries(self):
+        with Sandbox() as box:
+            self.sign_in()
+            r = remote()
+            cache = os.path.join(box.plugin_state, "claude-extra.json")
+            r.save_spend(cache, {"ok": True, "used": 1, "fetchedAt": time.time() - 400,
+                                 "credentialId": r._common.credential_id("test-token")})
+            with mock.patch.object(r.urllib.request, "urlopen", side_effect=TimeoutError) as opener:
+                result = r.claude_extra(cache)
+                again = r.claude_extra(cache)
+            self.assertEqual(result, again)
+            self.assertTrue(result["stale"])
+            self.assertEqual(result["used"], 1)
+            self.assertEqual(opener.call_count, 1)
+
+    def test_retry_after_accepts_http_dates_and_long_delays(self):
+        r = remote()
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        later = format_datetime(now + timedelta(hours=2), usegmt=True)
+        self.assertEqual(r.retry_after(later, now.timestamp()), 7200)
+        self.assertEqual(r.retry_after("7200", now.timestamp()), 7200)
+        self.assertEqual(r.retry_after(None, now.timestamp()), 600)
+
+    def test_a_concurrent_check_does_not_call_provider(self):
+        with Sandbox() as box:
+            os.makedirs(box.plugin_state)
+            r = remote()
+            with open(os.path.join(box.plugin_state, "claude-extra.json.lock"), "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with mock.patch.object(r.sys, "argv", ["remote.py", "claude"]), mock.patch.object(r, "claude_extra") as check:
+                    self.assertEqual(r.main(), 75)
+                    check.assert_not_called()
+
     def test_lapsed_token_is_not_sent(self):
         with Sandbox() as box:
             self.sign_in(expires_ms=1000)
@@ -140,7 +221,8 @@ class OpenRouter(unittest.TestCase):
                 raise urllib.error.URLError("down")
             if path.startswith("/keys"):
                 if management_refused:
-                    raise http_error(403)
+                    with http_error(403) as error:
+                        raise error
                 return [{"usage_daily": 1, "usage_weekly": 2, "usage_monthly": 3},
                         {"usage_daily": 0.5, "usage_weekly": 1, "usage_monthly": 1}] if path.endswith("=0") else []
             if path.startswith("/analytics"):
@@ -150,7 +232,8 @@ class OpenRouter(unittest.TestCase):
                         "limit": 20, "limit_remaining": 12, "limit_reset": "monthly"}
             if path == "/credits" and key == "inference":
                 return {"total_credits": 50, "total_usage": 37.6}
-            raise http_error(403)
+            with http_error(403) as error:
+                raise error
         return get
 
     def test_no_keys_is_none(self):

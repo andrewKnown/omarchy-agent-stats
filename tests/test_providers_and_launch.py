@@ -86,11 +86,12 @@ class DisplaySettings(unittest.TestCase):
 class Launch(unittest.TestCase):
     """launch.sh with stand-ins for every command it could start."""
 
-    def run_launch(self, *args, cursor_auth=None):
+    def run_launch(self, *args, cursor_auth=None, extra_bins=(), host_path=True):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = os.path.join(tmp, "bin")
             os.makedirs(bin_dir)
-            for name in ("omarchy-launch-tui", "omarchy-agent", "xdg-open", "omarchy-shell", "cursor-agent", "claude"):
+            for name in ("omarchy-launch-tui", "omarchy-agent", "xdg-open", "omarchy-shell",
+                         "cursor-agent", "claude", "gtk-launch", "uwsm-app", *extra_bins):
                 with open(os.path.join(bin_dir, name), "w") as fh:
                     fh.write('#!/bin/bash\necho "[%s] $*"\n' % name)
                 os.chmod(os.path.join(bin_dir, name), 0o755)
@@ -101,9 +102,12 @@ class Launch(unittest.TestCase):
             if cursor_auth is not None:
                 with open(os.path.join(tmp, "cfg", "cursor", "auth.json"), "w") as fh:
                     json.dump(cursor_auth, fh)
-            env = {"PATH": bin_dir + ":/usr/bin:/bin", "HOME": tmp, "XDG_CONFIG_HOME": os.path.join(tmp, "cfg"),
+            # host_path=False hides real binaries (e.g. an installed grok-bot) so
+            # "not installed" fallbacks can be tested on a machine that has them.
+            path = bin_dir + (":/usr/bin:/bin" if host_path else "")
+            env = {"PATH": path, "HOME": tmp, "XDG_CONFIG_HOME": os.path.join(tmp, "cfg"),
                    "XDG_RUNTIME_DIR": tmp}
-            out = subprocess.run(["bash", os.path.join(ROOT, "launch.sh"), *args], env=env, cwd=tmp,
+            out = subprocess.run(["/bin/bash", os.path.join(ROOT, "launch.sh"), *args], env=env, cwd=tmp,
                                  capture_output=True, text=True, timeout=20)
             return out.stdout.strip()
 
@@ -117,15 +121,41 @@ class Launch(unittest.TestCase):
     def test_cursor_with_keyring_sign_in_launches_normally(self):
         self.assertEqual(self.run_launch("cursor-agent", cursor_auth={"storedIn": "os-secret-store"}), "[omarchy-agent]")
 
+    def test_grok_bot_opens_the_desktop_app(self):
+        self.assertEqual(self.run_launch("grok-bot", "https://cursor.com/dashboard", extra_bins=("grok-bot",)),
+                         "[uwsm-app] -- gtk-launch grok-bot.desktop")
+
+    def test_missing_grok_bot_opens_cursor_dashboard(self):
+        self.assertEqual(self.run_launch("grok-bot", "https://cursor.com/dashboard", host_path=False),
+                         "[xdg-open] https://cursor.com/dashboard")
+
+    def test_openrouter_ori_goes_through_omarchy(self):
+        self.assertEqual(self.run_launch("ori", "https://openrouter.ai/activity", extra_bins=("ori",)),
+                         "[omarchy-agent]")
+
+    def test_deepseek_harness_goes_through_omarchy(self):
+        self.assertEqual(self.run_launch("dsh", "https://platform.deepseek.com/usage", extra_bins=("dsh",)),
+                         "[omarchy-agent]")
+
+    def test_minimax_code_goes_through_omarchy(self):
+        self.assertEqual(self.run_launch("mcode", "https://platform.minimax.io", extra_bins=("mcode",)),
+                         "[omarchy-agent]")
+
+    def test_missing_ori_opens_openrouter_activity(self):
+        self.assertEqual(self.run_launch("ori", "https://openrouter.ai/activity", host_path=False),
+                         "[xdg-open] https://openrouter.ai/activity")
+
     def test_missing_cli_opens_its_page(self):
-        self.assertEqual(self.run_launch("notinstalled", "https://openrouter.ai/activity"),
+        self.assertEqual(self.run_launch("notinstalled", "https://openrouter.ai/activity", host_path=False),
                          "[xdg-open] https://openrouter.ai/activity")
 
     def test_missing_cli_without_page_opens_agents_panel(self):
-        self.assertEqual(self.run_launch("notinstalled", ""), "[omarchy-shell] omarchy.agents toggle")
+        self.assertEqual(self.run_launch("notinstalled", "", host_path=False),
+                         "[omarchy-shell] omarchy.agents toggle")
 
     def test_unsafe_url_is_refused(self):
-        self.assertEqual(self.run_launch("notinstalled", "https://x.com/a;rm"), "[omarchy-shell] omarchy.agents toggle")
+        self.assertEqual(self.run_launch("notinstalled", "https://x.com/a;rm", host_path=False),
+                         "[omarchy-shell] omarchy.agents toggle")
 
     def test_bad_agent_name_does_nothing(self):
         self.assertEqual(self.run_launch("../etc"), "")

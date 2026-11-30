@@ -18,7 +18,7 @@ the strip uses:
 |---|---|
 | **Full** (default) | Badges, meters, prepaid / extra text |
 | **Compact** | Badges only for every shown provider |
-| **Alerts** | Badges only for providers near a limit (or low balance); `OK` when none are |
+| **Alerts** | Badges only for providers near a limit, low on balance, or with a free reset; `OK` otherwise |
 | **Summary** | One chip (`OK`, or `2|8%` for count and tightest remaining) |
 
 **Sort** orders the bar and the Usage panel: **Name**, **Critical** (least
@@ -35,25 +35,43 @@ meters; click a row to launch that agent. In Compact / Alerts / Summary, clickin
 | Right click | Open the menu | Open the menu |
 | Middle click | Refresh usage now | Refresh usage now |
 
-An agent opens through Omarchy's own `omarchy-agent` launcher, in the same
-terminal with the same flags and account as the `Super` launch; your default
-agent setting is never changed. Providers with no app of their own open their
-usage page instead (DeepSeek's usage page, AI Studio usage for Gemini, the Cursor
-dashboard for Grok Bot, OpenRouter activity), and an agent whose CLI isn't
-installed opens its page or else the Agents panel. While Cursor's sign-in is in
-`~/.config/cursor/auth.json` (the workaround for omacom/omarchy#19559), Cursor
-starts with the display hidden from it, so launching it from the bar doesn't
-move the sign-in back into the keyring and blank its usage and Grok Bot's.
+When Omarchy reports banked resets, the bar shows a count such as `↻2`.
+Hover for the next expiry. The count, expiry, and redemption shortcut appear
+at the top of the right-click menu and in the **Usage…** panel. For Codex, the shortcut launches your active
+Omarchy Codex account. Enter `/usage`, choose **Redeem reset**, and confirm
+in Codex. **Refresh** updates the count through Omarchy's usual usage check.
+Claude's Usage shortcut opens its web settings when Omarchy reports Claude
+reset credits. The widget displays reset counts for any provider whose Omarchy
+usage record includes them. The bundled Omarchy collectors currently report
+banked resets for Codex. Redemption shortcuts are provider-specific.
+
+Each provider icon opens that provider's app:
+
+| Bar id | Opens |
+|---|---|
+| Claude, Codex, Grok, Copilot, Cursor, Kimi, Qwen, Muse, Hermes, Devin, Antigravity, OpenCode | Omarchy's `omarchy-agent` for that CLI (same terminal/flags/account as `Super`) |
+| OpenRouter | Ori (`ori`) |
+| DeepSeek | DeepSeek Harness (`dsh`) |
+| MiniMax | MiniMax Code (`mcode`) |
+| Grok Bot | the Grok Bot desktop app (`gtk-launch`) |
+
+Your default agent setting is never changed. If that command isn't installed, the
+click opens the provider's usage page when one is known (OpenRouter activity, DeepSeek
+usage, AI Studio for Gemini, Cursor dashboard for Grok Bot, …) or else the Agents
+panel. While Cursor's sign-in is in `~/.config/cursor/auth.json` (the workaround for
+omacom/omarchy#19559), Cursor starts with the display hidden from it, so launching it
+from the bar doesn't move the sign-in back into the keyring and blank its usage and
+Grok Bot's.
 
 The right-click menu holds the everyday choices: **Bar layout**, **Sort**,
 **Today total (Σ)**, **Agent badge** (letters or logos), **Update frequency**,
-**Show in bar** (each provider on or off), then **Usage…**, **Settings &
-providers…**, **Agents panel** and **Refresh**.
+**Show in bar** (each provider on or off), then **Usage…**, **Settings…**, **Agents panel** and **Refresh**.
 
-**Settings & providers…** opens a setup screen in Omarchy's floating terminal.
+**Settings…** opens a setup screen in Omarchy's floating terminal.
 Its **Display & alerts** page covers the rest: bar layout and sort, the activity
 pulse, when meters turn red, the low usage ring and its threshold (also used by
-Alerts / Summary), what prepaid providers show and their low-balance ring, where
+Alerts / Summary), the exhausted mark (cross / skull) and auth-disconnected
+warning, what prepaid providers show and their low-balance ring, where
 OpenRouter's numbers come from, and the Claude extra-usage check. Below it are
 the providers themselves (see "Providers and keys").
 
@@ -88,7 +106,7 @@ or a balance (Antigravity, Claude, Codex, Copilot, Cursor, DeepSeek, Grok, Grok
 Bot, Kimi, Ollama Cloud, OpenRouter, Z.ai and more, as you sign in to them),
 plus the Gemini API, in alphabetical order.
 
-**Settings & providers…** in the menu opens a small setup screen in Omarchy's
+**Settings…** in the menu opens a small setup screen in Omarchy's
 floating terminal (`providers.py`). It lists every provider with what Omarchy
 currently reports, and for each one:
 
@@ -113,7 +131,7 @@ Keys are never shown in full or written anywhere else.
 
 ## Google Gemini API (AI Studio)
 
-Pick **Gemini API (AI Studio)** in **Settings & providers…** to show Gemini API
+Pick **Gemini API (AI Studio)** in **Settings…** to show Gemini API
 usage in the bar (its logo, or `GM` with letter badges): today's tokens, with requests (and failures) and
 input/output tokens per model on hover. Click it to open AI Studio's usage page.
 
@@ -177,9 +195,10 @@ Why those floors:
 Agents are refreshed with Omarchy's own `omarchy agent usage-update` for the
 agents shown, and any hidden one with tokens today: a full refresh (limits and today's tokens), since the
 `--limits-only` kind reuses the token scan for up to 15 minutes. Middle-click
-forces a full refresh at any time, the network checks included (Claude's
-extra usage still waits out any "too many requests" and stays a minute clear of
-Omarchy's own Claude check).
+starts a full collection using Omarchy’s normal provider caches. The widget
+rereads usage when the updater exits. Claude’s optional extra-usage check
+waits at least a minute after Omarchy’s last successful Claude check and
+honors Anthropic’s retry deadline.
 
 ## Prepaid balances (OpenRouter)
 
@@ -225,6 +244,12 @@ Spend can come from two places:
 
 ## Claude extra usage
 
+The same check also returns Claude's plan limits, so while it is on the meters
+use them whenever they are newer than Omarchy's record (and less than 15
+minutes old, with a single Claude account). With or without it, a window that
+reset after Omarchy's last good check is left out rather than shown as 0%
+used, and the tooltip says how old the limits are.
+
 When a Claude plan limit is used up, an account with extra usage turned on
 keeps working on pay-as-you-go credits. With `claudeExtra` on (off by
 default), the widget shows that month's extra-usage credit: on hover always
@@ -241,7 +266,10 @@ Omarchy's own collector read, at most every five minutes, with the access token
 Claude Code keeps in `$CLAUDE_CONFIG_DIR/.credentials.json` (default
 `~/.claude`). The token is sent only to api.anthropic.com and never refreshed
 or stored; while it has lapsed the check is skipped until Claude Code next runs.
-The numbers are cached in `~/.local/state/omarchy-agent-stats/claude-extra.json`.
+The numbers are cached in `~/.local/state/omarchy-agent-stats/claude-extra.json`
+and tied to the Claude Code credential that produced them. With Omarchy-managed
+Claude accounts, the widget displays the active account’s plan limits from
+Omarchy. Extra usage is available for the standalone Claude Code sign-in.
 
 ## Requirements
 
@@ -272,6 +300,8 @@ Set these on the widget's entry in `~/.config/omarchy/shell.json`, or with
 | `activityPulse` | `false` | Gently pulse an agent's badge while its CLI is working |
 | `lowAlert` | `Off` | `Ring` draws a ring in the bar's urgent colour around an agent when any of its limits is nearly used up; `Pulse` makes that ring breathe |
 | `lowAlertAt` | `10` | Remaining percentage (1–50) at or below which the ring appears. The menu offers 5, 10, 20 and 30; any other value can be set here |
+| `exhaustedMark` | `Cross` | When a provider is fully used up (and not on extra usage): `Cross` through the badge, `Skull` on top, or `Off`. Breathes gently |
+| `showAuthMark` | `true` | Warning chip when Omarchy or a live check says sign-in lapsed / refused, or a key is missing (Grok/Antigravity “Limits paused”, Gemini `gcloud auth`, …) |
 | `prepaidText` | `Balance` | What a prepaid agent shows: `Balance`, `Today` (spent today) or `Month` (spent this month) |
 | `lowBalanceAt` | `5` | Dollars of balance at or below which a prepaid agent gets the ring; `0` turns it off |
 | `openrouterLive` | `false` | Ask openrouter.ai directly for exact spend and balance (see above) |
@@ -292,6 +322,18 @@ running agent CLIs (`claude`, `codex`, `grok`, …) from `/proc` over one second
 An agent counts as working once its processes use more than about 3% of one
 core, so a session that's open but idle doesn't pulse. It only reads `/proc`
 and runs only while the option is on.
+
+**Exhausted mark:** when every plan limit is at 100% (and the account isn't
+continuing on Claude extra usage), or a prepaid balance is empty, the badge
+gets a cross or skull on top (right-click menu → Exhausted mark). Hover says
+Exhausted.
+
+**Auth warning:** Omarchy's usage records and the live Gemini / OpenRouter
+checks already report lapsed tokens, refused keys, and missing `gcloud`
+sign-in. When `showAuthMark` is on, those providers get a small ⚠ on the
+badge (and show in Alerts mode). Hover shows the status and Omarchy's help
+text. Start the agent or re-auth from Settings to clear it — no extra network
+round-trip beyond the checks you already enabled.
 
 The usage itself is refreshed by the Agents plugin (every 15 minutes, or
 faster near a limit). Middle click asks it to refresh right away.

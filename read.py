@@ -17,6 +17,7 @@
 import importlib.util
 import json
 import os
+import re
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -30,6 +31,31 @@ load_spend, save_spend = _common.load_json, _common.save_json
 MAX_AGENTS = 16
 MAX_LIMITS = 4
 
+# Phrases Omarchy (and our live checks) use when a provider's sign-in or key
+# is missing, lapsed or refused — shown as a disconnected mark on the badge.
+AUTH_STATUS = ("sign-in expired", "waiting for auth", "limits paused")
+AUTH_HINTS = (
+  "sign-in", "sign in", "refused", "expired", "lapsed", "waiting for auth",
+  "gcloud auth", "not signed", "no openrouter key", "no key found",
+  "auth login", "gcloud not", "not installed",
+)
+
+
+def read_auth(record=None, *, status="", help_text="", error=""):
+  """A compact auth failure for the bar, or None when sign-in looks fine."""
+  if record is not None:
+    status = text(record.get("usageStatusText"), 80)
+    help_text = text(record.get("authHelpText"), 160)
+  else:
+    status, help_text, error = text(status, 80), text(help_text, 160), text(error, 80)
+  blob = " ".join(part for part in (status, help_text, error) if part).lower()
+  if not blob:
+    return None
+  if status.lower() in AUTH_STATUS or any(hint in blob for hint in AUTH_HINTS):
+    label = status or ("Disconnected" if error else "Auth required")
+    return {"ok": False, "status": text(label, 40), "help": text(help_text or error, 120)}
+  return None
+
 
 def read_balance(record):
     raw = record.get("balance")
@@ -41,6 +67,16 @@ def read_balance(record):
     currency = text(raw.get("currency") or "USD", 3).upper()
     return {"remaining": remaining, "funded": funded, "spent": spent,
             "currency": currency if currency.isalpha() else "USD"}
+
+
+def read_reset_credits(record):
+    raw = record.get("resetCredits")
+    if record.get("limitsStale") is True or not isinstance(raw, dict):
+        return None
+    count = raw.get("available")
+    if type(count) is not int or not 0 < count <= 10000:
+        return None
+    return {"available": count, "nextExpiresAt": text(raw.get("nextExpiresAt"), 40)}
 
 
 def track_spend(entry, spent, now):
@@ -87,6 +123,40 @@ def age_arg(name, default, floor):
     return default
 
 
+def window_over(limit, now):
+    try:
+        reset = datetime.fromisoformat(limit["resetsAt"].replace("Z", "+00:00"))
+        return reset.timestamp() <= now
+    except (ValueError, TypeError, OverflowError, OSError):
+        return False
+
+
+def fresher_claude_limits(agent, extra, single_account):
+    """Use the limits from the extra usage check when they are newer than
+    Omarchy's. With several accounts the record may describe another one."""
+    at = _common.stamp_seconds(extra.get("limitsAt"))
+    now = time.time()
+    if not single_account or not isinstance(extra.get("limits"), list):
+        return
+    if not 0 <= now - at <= 900 or at <= agent.get("limitsAt", 0):
+        return
+    limits = []
+    for item in extra["limits"][:MAX_LIMITS]:
+        percent = money(item.get("percent")) if isinstance(item, dict) else None
+        if percent is None:
+            continue
+        limit = {"label": text(item.get("label")), "percent": min(100.0, percent),
+                 "resetsAt": text(item.get("resetsAt"), 40)}
+        if not window_over(limit, now):
+            limits.append(limit)
+    if limits:
+        agent.update(limits=limits, stale=bool(extra.get("stale")), limitsAt=at, checkedAt=round(at))
+        if agent["stale"]:
+            agent["staleNote"] = text(extra.get("error") or "Not up to date", 80)
+        else:
+            agent.pop("staleNote", None)
+
+
 def cached(name, age):
     """A remote.py result from its cache file: None when there is nothing to
     check with (no key or sign-in) or no check has run yet ({"pending": True}
@@ -96,13 +166,10 @@ def cached(name, age):
         return {"ok": False, "pending": True}
     if data.get("missing"):
         return None
-    try:
-        checked = float(data.get("checkedAt") or data.get("fetchedAt") or 0)
-    except (TypeError, ValueError):
-        checked = 0
-    if data.get("ok") and time.time() - checked > max(3 * age, 900):
+    fetched = _common.stamp_seconds(data.get("fetchedAt") or data.get("checkedAt"))
+    if data.get("ok") and not 0 <= time.time() - fetched <= max(3 * age, 900):
         data["stale"] = True
-        data["error"] = data.get("error") or "not checked since " + time.strftime("%H:%M", time.localtime(checked))
+        data["error"] = data.get("error") or "Last successful check is out of date"
     return data
 
 
@@ -128,57 +195,77 @@ def main():
     except OSError:
         names = []
     for name in names:
-        path = os.path.join(usage_dir, name)
-        try:
-            if os.path.getsize(path) > 2_000_000:
-                continue
-            with open(path, encoding="utf-8") as fh:
-                record = json.load(fh)
-        except (OSError, ValueError):
+        agent_id = name[:-5]
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,23}", agent_id):
             continue
-        if not isinstance(record, dict):
+        record = load_spend(os.path.join(usage_dir, name))
+        if not record or record.get("id", agent_id) != agent_id:
             continue
-        agent_id = text(record.get("id") or name[:-5], 24)
         agent_name = text(record.get("name") or agent_id, 32)
+        updated = text(record.get("updatedAt"), 48)
         try:
+            record_day = datetime.fromisoformat(updated).astimezone().date() if updated else now.date()
             tokens = int(record.get("todayTotalTokens") or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError, OSError):
             tokens = 0
-        if 0 < tokens < 10**13:
+            record_day = None
+        if record_day == now.date() and 0 < tokens < 10**13:
             today[agent_id] = (agent_name, tokens)
         raw = record.get("limits")
         if not isinstance(raw, list):
             raw = []
+        stale = record.get("limitsStale") is True
         limits = []
         for item in raw[:MAX_LIMITS]:
             if not isinstance(item, dict):
                 continue
-            try:
-                percent = float(item.get("percent"))
-            except (TypeError, ValueError):
+            percent = money(item.get("percent"))
+            if percent is None:
                 continue
-            limits.append({
-                "label": text(item.get("label")),
-                # Records store the share used as a 0-1 fraction.
-                "percent": round(max(0.0, min(1.0, percent)) * 100, 1),
-                "resetsAt": text(item.get("resetsAt"), 40),
-            })
+            limit = {"label": text(item.get("label")), "percent": min(100.0, percent * 100),
+                     "resetsAt": text(item.get("resetsAt"), 40)}
+            if agent_id == "claude":
+                if window_over(limit, now.timestamp()):
+                    stale = True
+                    continue
+                # The collector uses a zero without a reset for elapsed windows.
+                if record.get("limitsStale") is True and percent == 0 and not limit["resetsAt"]:
+                    continue
+            limits.append(limit)
         balance = read_balance(record)
-        if not limits and not balance:
+        credits = read_reset_credits(record)
+        # Keep Claude listed when every stale window was dropped as a guess.
+        if not limits and not balance and not credits and not (agent_id == "claude" and (raw or record.get("usageStatusText"))):
             continue
         entry = {
             "id": agent_id,
             "name": agent_name,
-            "stale": record.get("limitsStale") is True,
+            "stale": stale,
             "limits": limits,
         }
+        if credits:
+            entry["resetCredits"] = credits
+        auth = read_auth(record)
+        if auth:
+            entry["auth"] = auth
         # When Omarchy last asked the provider, so the widget's own refreshes
         # count Omarchy's checks instead of piling on top of them.
         checked = _common.stamp_seconds(record.get("limitsFetchedAt"))
+        if checked > now.timestamp() + 60:
+            checked = 0
         if checked:
             entry["checkedAt"] = round(checked)
+        if agent_id == "claude":
+            entry["limitsAt"] = checked
+            entry["singleAccount"] = not record.get("accounts")
+            if stale or not limits:
+                entry["stale"] = True
+                note = text(record.get("usageStatusText") or "Not up to date", 40)
+                if checked:
+                    note += ": limits as of " + time.strftime("%a %H:%M", time.localtime(checked))
+                entry["staleNote"] = note
         if agent_id == "openrouter" and live_openrouter:
-            openrouter_record = (agent_id, agent_name, record.get("limitsStale") is True, limits, balance)
+            openrouter_record = (agent_id, agent_name, record.get("limitsStale") is True, limits, balance, auth)
             continue
         if balance:
             snap = spend.get(agent_id)
@@ -193,7 +280,8 @@ def main():
 
     if live_openrouter:
         live = cached("openrouter-live.json", age_arg("openrouter-age", 55, 30))
-        oid, oname, ostale, olimits, obalance = openrouter_record or ("openrouter", "OpenRouter", False, [], None)
+        oid, oname, ostale, olimits, obalance, oauth = openrouter_record or (
+          "openrouter", "OpenRouter", False, [], None, None)
         if live and live.get("ok"):
             prepaid = {"remaining": live.get("remaining"), "funded": live.get("funded"), "spent": live.get("spent"),
                        "currency": "USD", "today": live.get("today"), "week": live.get("week"),
@@ -215,18 +303,25 @@ def main():
                 prepaid.update(remaining=obalance["remaining"], funded=obalance["funded"], spent=obalance["spent"])
             if live.get("scope") == "account":
                 olimits = []  # one key's cap says little next to the whole account's spend
-            elif not olimits and live.get("limit"):
-                used = (live["limit"] - live["limitRemaining"]) / live["limit"]
-                reset = live.get("limitReset") or ""
+            elif not olimits and money(live.get("limit")) and money(live.get("limitRemaining")) is not None:
+                used = (money(live["limit"]) - money(live["limitRemaining"])) / money(live["limit"])
+                reset = text(live.get("limitReset"), 12)
                 olimits = [{"label": (reset.capitalize() + " key limit") if reset else "Key limit",
                             "percent": round(max(0.0, min(1.0, used)) * 100, 1), "resetsAt": ""}]
-            agents.append({"id": oid, "name": oname, "stale": bool(live.get("stale")), "limits": olimits,
-                           "prepaid": prepaid, "liveError": text(live.get("error") or "", 80)})
+            entry = {"id": oid, "name": oname, "stale": bool(live.get("stale")), "limits": olimits,
+                     "prepaid": prepaid, "liveError": text(live.get("error") or "", 80)}
+            live_auth = read_auth(error=live.get("error") or "") or oauth
+            if live_auth:
+                entry["auth"] = live_auth
+            agents.append(entry)
         elif openrouter_record and (olimits or obalance):
             # No key for the live check, or it has never answered: use Omarchy's numbers.
-            entry = {"id": oid, "name": oname, "stale": ostale, "limits": olimits,
-                     "liveError": "no OpenRouter key found" if live is None
-                     else "checking…" if live.get("pending") else text(live.get("error") or "", 80)}
+            live_error = ("no OpenRouter key found" if live is None
+                          else "checking…" if live.get("pending") else text(live.get("error") or "", 80))
+            entry = {"id": oid, "name": oname, "stale": ostale, "limits": olimits, "liveError": live_error}
+            live_auth = read_auth(error=live_error) or oauth
+            if live_auth:
+                entry["auth"] = live_auth
             if obalance:
                 snap = spend.get(oid)
                 if not isinstance(snap, dict):
@@ -240,15 +335,26 @@ def main():
 
     if want_claude_extra:
         extra = cached("claude-extra.json", age_arg("claude-age", 300, 300))
-        if extra is not None and extra.get("pending"):
+        if extra and extra.get("pending"):
             extra = None
+        if extra:
+            identity = _common.credential_id(_common.claude_oauth().get("accessToken"))
+            if (identity or extra.get("credentialId")) and extra.get("credentialId") != identity:
+                extra = None
         for agent in agents:
-            if agent["id"] == "claude" and extra is not None:
+            if agent["id"] != "claude":
+                continue
+            if not agent.get("singleAccount"):
+                agent["extra"] = {"error": "Extra usage is unavailable with managed Claude accounts"}
+                continue
+            if extra is not None:
                 if extra.get("ok"):
+                    fresher_claude_limits(agent, extra, agent.get("singleAccount"))
+                if extra.get("ok") and extra.get("used") is not None:
                     agent["extra"] = {k: extra.get(k) for k in ("enabled", "used", "limit", "currency", "reached", "stale")}
                     if extra.get("error"):
                         agent["extra"]["error"] = text(extra["error"], 80)
-                else:
+                elif not extra.get("ok") or extra.get("error"):
                     agent["extra"] = {"error": text(extra.get("error") or "unavailable", 80)}
 
     if gemini_projects:
@@ -261,12 +367,30 @@ def main():
         entry = {"id": "gemini-api", "name": "Gemini API", "stale": bool(g.get("stale")), "limits": []}
         if g.get("ok"):
             entry["gemini"] = {k: g.get(k) for k in ("requests", "errors", "models", "perProject")}
-            entry["gemini"]["tokens"] = sum(c["in"] + c["out"] for c in (g.get("models") or {}).values())
+            raw_models = g.get("models")
+            models = {}
+            if isinstance(raw_models, dict):
+                for model, counts in list(raw_models.items())[:100]:
+                    if isinstance(counts, dict):
+                        model_counts = {}
+                        for direction in ("in", "out"):
+                            count = counts.get(direction)
+                            model_counts[direction] = count if type(count) is int and 0 <= count < 10**13 else 0
+                        models[text(model, 64)] = model_counts
+            entry["gemini"]["models"] = models
+            entry["gemini"]["tokens"] = sum(c["in"] + c["out"] for c in models.values())
             if 0 < entry["gemini"]["tokens"] < 10**13:
                 today["gemini-api"] = ("Gemini API", int(entry["gemini"]["tokens"]))
         if g.get("error"):
             entry["liveError"] = text(g["error"], 80)
+        gemini_auth = read_auth(error=g.get("error") or "")
+        if gemini_auth and not g.get("pending"):
+            entry["auth"] = gemini_auth
         agents.append(entry)
+
+    for agent in agents:
+        agent.pop("limitsAt", None)
+        agent.pop("singleAccount", None)
 
     if spend_changed:
         save_spend(spend_path, spend)
