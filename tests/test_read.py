@@ -303,5 +303,25 @@ class ClaudeLimits(unittest.TestCase):
         self.assertEqual([x["percent"] for x in agent["limits"]], [0.0, 18.0])
 
 
+class ElapsedWindows(unittest.TestCase):
+    """Past resetsAt must clear meters so the exhausted logo mark drops."""
+
+    def test_elapsed_non_claude_window_clears_to_zero(self):
+        with Sandbox() as box:
+            box.write_record("grok", {"limits": [
+                {"label": "Weekly", "percent": 1.0, "resetsAt": "2000-01-01T00:00:00+00:00"}]})
+            agent = run_read()["agents"][0]
+        self.assertEqual(agent["limits"][0]["percent"], 0.0)
+        self.assertTrue(agent["stale"])
+
+    def test_future_window_stays_full(self):
+        with Sandbox() as box:
+            box.write_record("grok", {"limits": [
+                {"label": "Weekly", "percent": 1.0, "resetsAt": "2099-01-01T00:00:00+00:00"}]})
+            agent = run_read()["agents"][0]
+        self.assertEqual(agent["limits"][0]["percent"], 100.0)
+        self.assertFalse(agent["stale"])
+
+
 if __name__ == "__main__":
     unittest.main()

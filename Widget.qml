@@ -77,11 +77,23 @@ Panel {
   }
   // Show a disconnected mark when Omarchy / live checks say sign-in or key failed.
   readonly property bool showAuthMark: setting("showAuthMark", true) !== false
+  // A window whose resetsAt has passed is already clear, even if Omarchy's
+  // last fetch still says 100% — otherwise the exhausted mark sticks on the logo.
+  function limitStillOpen(limit) {
+    if (!limit || !limit.resetsAt) return true
+    var t = Date.parse(limit.resetsAt)
+    return isNaN(t) || t > Date.now()
+  }
+  function limitPercent(limit) {
+    var _ = root.tick
+    if (!limitStillOpen(limit)) return 0
+    return Number(limit.percent) || 0
+  }
   // The tightest limit (least remaining) of an agent, as remaining percent.
   function remaining(agent) {
     var least = 100
     for (var i = 0; i < agent.limits.length; i++)
-      least = Math.min(least, 100 - Number(agent.limits[i].percent))
+      least = Math.min(least, 100 - limitPercent(agent.limits[i]))
     return Math.max(0, least)
   }
   function limitLow(agent) { return agent.limits.length > 0 && remaining(agent) <= lowAlertAt }
@@ -92,10 +104,12 @@ Panel {
       && agent.prepaid.remaining !== undefined && Number(agent.prepaid.remaining) <= lowBalanceAt
   }
   // Fully used up and not carrying on with extra usage / prepaid empty.
+  // Extra usage being off is not exhaustion — only a full plan window is
+  // (or an empty prepaid balance). Otherwise Claude kept a permanent ✕ with
+  // healthy session/weekly meters whenever extra usage was disabled.
   function exhausted(agent) {
     if (!agent) return false
     if (onExtra(agent)) return false
-    if (extraSpent(agent)) return true
     if (fullLimits(agent).length > 0) return true
     return !!agent.prepaid && agent.prepaid.remaining !== null
       && agent.prepaid.remaining !== undefined && Number(agent.prepaid.remaining) <= 0
@@ -217,10 +231,13 @@ Panel {
   readonly property bool claudeExtra: setting("claudeExtra", false) === true
 
   // A plan limit at 100% blocks the agent until it resets, unless the account
-  // has extra usage (pay-as-you-go) to carry on with.
+  // has extra usage (pay-as-you-go) to carry on with. Elapsed windows (resetsAt
+  // in the past) no longer count, so the cross/skull clears with the clock.
   function fullLimits(agent) {
+    var _ = root.tick
     var out = []
-    for (var i = 0; i < agent.limits.length; i++) if (Number(agent.limits[i].percent) >= 100) out.push(agent.limits[i])
+    for (var i = 0; i < agent.limits.length; i++)
+      if (limitPercent(agent.limits[i]) >= 100) out.push(agent.limits[i])
     return out
   }
   function blockedUntil(agent) {
@@ -751,11 +768,33 @@ Panel {
   function openPanel() { Quickshell.execDetached(["omarchy-shell", "omarchy.agents", "toggle"]) }
 
   property int tick: 0
+  // Ids whose resetsAt just elapsed while Omarchy still shows 100% — refresh them.
+  function agentsNeedingLimitRefresh() {
+    var due = []
+    for (var i = 0; i < agents.length; i++) {
+      var a = agents[i], limits = a.limits || []
+      for (var j = 0; j < limits.length; j++) {
+        if (Number(limits[j].percent) >= 100 && limits[j].resetsAt && !limitStillOpen(limits[j])) {
+          if (/^[a-z][a-z0-9-]{0,23}$/.test(String(a.id)) && a.id !== "gemini-api") due.push(String(a.id))
+          break
+        }
+      }
+    }
+    return due
+  }
   Timer {
-    interval: 30000
+    // Ticks so elapsed resetsAt clear the exhausted mark without waiting for
+    // Omarchy's next fetch; when one has elapsed, nudge that provider too.
+    interval: 15000
     repeat: true
     running: true
-    onTriggered: root.tick++
+    onTriggered: {
+      root.tick++
+      var due = root.agentsNeedingLimitRefresh()
+      if (due.length === 0 || nudger.running) return
+      nudger.command = ["omarchy-agent-usage-update"].concat(due)
+      nudger.running = true
+    }
   }
 
   visible: visibleAgents.length > 0 || todayTokens > 0 || summaryMode
@@ -898,7 +937,7 @@ Panel {
             id: badgeBox
             readonly property bool busy: root.activityPulse && root.busyIds.indexOf(agentItem.modelData.id) !== -1
             readonly property bool showLogo: root.useLogos && logo.status === Image.Ready
-            readonly property bool exhaustedShown: root.exhausted(agentItem.modelData) && root.exhaustedMark !== "Off"
+            readonly property bool exhaustedShown: (root.tick, root.exhausted(agentItem.modelData) && root.exhaustedMark !== "Off")
             readonly property bool authShown: root.authBroken(agentItem.modelData)
             anchors.verticalCenter: parent.verticalCenter
             implicitWidth: showLogo ? 14 : letters.implicitWidth
@@ -1026,16 +1065,17 @@ Panel {
 
               Rectangle {
                 required property var modelData
+                readonly property real pct: (root.tick, root.limitPercent(modelData))
                 width: 18
                 height: 3
                 radius: 1.5
                 color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.25)
 
                 Rectangle {
-                  width: Math.max(modelData.percent > 0 ? 1.5 : 0, parent.width * modelData.percent / 100)
+                  width: Math.max(parent.pct > 0 ? 1.5 : 0, parent.width * parent.pct / 100)
                   height: parent.height
                   radius: parent.radius
-                  color: modelData.percent >= root.warnAt ? root.hot : root.fg
+                  color: parent.pct >= root.warnAt ? root.hot : root.fg
                 }
               }
             }
@@ -1382,7 +1422,7 @@ Panel {
                   height: 16
                   anchors.verticalCenter: parent.verticalCenter
                   readonly property bool showLogo: root.useLogos && usageLogo.status === Image.Ready
-                  readonly property bool exhaustedShown: root.exhausted(usageRow.modelData) && root.exhaustedMark !== "Off"
+                  readonly property bool exhaustedShown: (root.tick, root.exhausted(usageRow.modelData) && root.exhaustedMark !== "Off")
                   readonly property bool authShown: root.authBroken(usageRow.modelData)
                   Image {
                     id: usageLogo
@@ -1469,6 +1509,7 @@ Panel {
                   Text {
                     textFormat: Text.PlainText
                     text: {
+                      var _ = root.tick
                       var a = usageRow.modelData
                       if (root.authBroken(a)) return a.auth.status || "Disconnected"
                       if (root.exhausted(a)) return "Exhausted"
@@ -1478,7 +1519,7 @@ Panel {
                       if (a.limits.length > 0) return root.formatPercent(root.remaining(a)) + "% left"
                       return a.stale ? "stale" : ""
                     }
-                    color: (root.nearLimit(usageRow.modelData) || root.authBroken(usageRow.modelData)
+                    color: (root.tick, root.nearLimit(usageRow.modelData) || root.authBroken(usageRow.modelData)
                       || root.exhausted(usageRow.modelData)) ? root.hot : root.fg
                     opacity: 0.85
                     font.family: root.font
@@ -1496,16 +1537,17 @@ Panel {
 
                     Rectangle {
                       required property var modelData
+                      readonly property real pct: (root.tick, root.limitPercent(modelData))
                       width: 64
                       height: 4
                       radius: 2
                       color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.22)
 
                       Rectangle {
-                        width: Math.max(modelData.percent > 0 ? 2 : 0, parent.width * modelData.percent / 100)
+                        width: Math.max(parent.pct > 0 ? 2 : 0, parent.width * parent.pct / 100)
                         height: parent.height
                         radius: parent.radius
-                        color: modelData.percent >= root.warnAt ? root.hot : root.fg
+                        color: parent.pct >= root.warnAt ? root.hot : root.fg
                       }
                     }
                   }

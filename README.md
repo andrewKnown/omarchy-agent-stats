@@ -326,7 +326,10 @@ and runs only while the option is on.
 **Exhausted mark:** when every plan limit is at 100% (and the account isn't
 continuing on Claude extra usage), or a prepaid balance is empty, the badge
 gets a cross or skull on top (right-click menu → Exhausted mark). Hover says
-Exhausted.
+Exhausted. When that window's `resetsAt` time passes, the mark and meters clear
+straight away (and that provider is refreshed) — they don't wait for Omarchy's
+next scheduled fetch, so the logo doesn't stay crossed out after the limit
+resets.
 
 **Auth warning:** Omarchy's usage records and the live Gemini / OpenRouter
 checks already report lapsed tokens, refused keys, and missing `gcloud`

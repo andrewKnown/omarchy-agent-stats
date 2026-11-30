@@ -224,13 +224,16 @@ def main():
                 continue
             limit = {"label": text(item.get("label")), "percent": min(100.0, percent * 100),
                      "resetsAt": text(item.get("resetsAt"), 40)}
-            if agent_id == "claude":
-                if window_over(limit, now.timestamp()):
-                    stale = True
+            if window_over(limit, now.timestamp()):
+                # Quota period ended: clear the meter so the exhausted mark on
+                # the logo drops immediately, and mark stale so Omarchy re-probes.
+                stale = True
+                if agent_id == "claude":
                     continue
+                limit["percent"] = 0.0
+            elif agent_id == "claude" and record.get("limitsStale") is True and percent == 0 and not limit["resetsAt"]:
                 # The collector uses a zero without a reset for elapsed windows.
-                if record.get("limitsStale") is True and percent == 0 and not limit["resetsAt"]:
-                    continue
+                continue
             limits.append(limit)
         balance = read_balance(record)
         credits = read_reset_credits(record)
