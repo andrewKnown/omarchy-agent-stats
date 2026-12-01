@@ -37,7 +37,7 @@ AUTH_STATUS = ("sign-in expired", "waiting for auth", "limits paused")
 AUTH_HINTS = (
   "sign-in", "sign in", "refused", "expired", "lapsed", "waiting for auth",
   "gcloud auth", "not signed", "no openrouter key", "no key found",
-  "auth login", "gcloud not", "not installed",
+  "auth login", "gcloud not", "not installed", "http 401", "http 403",
 )
 
 
@@ -129,6 +129,18 @@ def window_over(limit, now):
         return reset.timestamp() <= now
     except (ValueError, TypeError, OverflowError, OSError):
         return False
+
+
+def update_claude_auth(agent, extra, now):
+    """Use a newer live result for the same credential as connection evidence."""
+    local_at = agent["limitsAt"]
+    attempted_at = _common.stamp_seconds(extra.get("attemptedAt"))
+    success_at = _common.stamp_seconds(extra.get("fetchedAt") or extra.get("limitsAt"))
+    failure = read_auth(error=extra.get("error") or "")
+    if failure and 0 < attempted_at <= now and attempted_at >= max(local_at, success_at):
+        agent["auth"] = failure
+    elif extra.get("ok") and not extra.get("stale") and 0 <= now - success_at <= 900 and success_at >= local_at:
+        agent.pop("auth", None)
 
 
 def fresher_claude_limits(agent, extra, single_account):
@@ -237,8 +249,9 @@ def main():
             limits.append(limit)
         balance = read_balance(record)
         credits = read_reset_credits(record)
-        # Keep Claude listed when every stale window was dropped as a guess.
-        if not limits and not balance and not credits and not (agent_id == "claude" and (raw or record.get("usageStatusText"))):
+        auth = read_auth(record)
+        # Keep disconnected providers eligible for the next automatic check.
+        if not limits and not balance and not credits and not auth and not (agent_id == "claude" and (raw or record.get("usageStatusText"))):
             continue
         entry = {
             "id": agent_id,
@@ -248,7 +261,6 @@ def main():
         }
         if credits:
             entry["resetCredits"] = credits
-        auth = read_auth(record)
         if auth:
             entry["auth"] = auth
         # When Omarchy last asked the provider, so the widget's own refreshes
@@ -313,16 +325,18 @@ def main():
                             "percent": round(max(0.0, min(1.0, used)) * 100, 1), "resetsAt": ""}]
             entry = {"id": oid, "name": oname, "stale": bool(live.get("stale")), "limits": olimits,
                      "prepaid": prepaid, "liveError": text(live.get("error") or "", 80)}
-            live_auth = read_auth(error=live.get("error") or "") or oauth
+            live_auth = read_auth(error=live.get("error") or "")
+            if not live_auth and live.get("stale"):
+                live_auth = oauth
             if live_auth:
                 entry["auth"] = live_auth
             agents.append(entry)
-        elif openrouter_record and (olimits or obalance):
+        else:
             # No key for the live check, or it has never answered: use Omarchy's numbers.
             live_error = ("no OpenRouter key found" if live is None
                           else "checking…" if live.get("pending") else text(live.get("error") or "", 80))
-            entry = {"id": oid, "name": oname, "stale": ostale, "limits": olimits, "liveError": live_error}
             live_auth = read_auth(error=live_error) or oauth
+            entry = {"id": oid, "name": oname, "stale": ostale, "limits": olimits, "liveError": live_error}
             if live_auth:
                 entry["auth"] = live_auth
             if obalance:
@@ -334,7 +348,8 @@ def main():
                 spend_changed = spend_changed or snap != before
                 obalance.update(today=t, month=m, todaySince=ds, monthSince=ms)
                 entry["prepaid"] = obalance
-            agents.append(entry)
+            if olimits or obalance or live_auth:
+                agents.append(entry)
 
     if want_claude_extra:
         extra = cached("claude-extra.json", age_arg("claude-age", 300, 300))
@@ -351,6 +366,7 @@ def main():
                 agent["extra"] = {"error": "Extra usage is unavailable with managed Claude accounts"}
                 continue
             if extra is not None:
+                update_claude_auth(agent, extra, now.timestamp())
                 if extra.get("ok"):
                     fresher_claude_limits(agent, extra, agent.get("singleAccount"))
                 if extra.get("ok") and extra.get("used") is not None:

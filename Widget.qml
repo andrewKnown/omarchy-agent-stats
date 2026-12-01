@@ -397,6 +397,7 @@ Panel {
 
   Process {
     id: reader
+    property string lastSnapshot: ""
     onExited: {
       if (root.readPending) {
         root.readPending = false
@@ -414,9 +415,11 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        if (text === reader.lastSnapshot) return
         try {
           var parsed = JSON.parse(text)
           if (!parsed || !Array.isArray(parsed.agents) || !Array.isArray(parsed.todayByAgent)) return
+          reader.lastSnapshot = text
           root.agents = parsed.agents
           root.todayTokens = Number(parsed.todayTokens) > 0 ? Number(parsed.todayTokens) : 0
           root.todayByAgent = parsed.todayByAgent
@@ -543,9 +546,11 @@ Panel {
       // A full refresh, not --limits-only: that one reuses the token scan for
       // up to 15 minutes, which left Σ tokens behind the meters.
       var cmd = ["omarchy-agent-usage-update"]
-      // The agents in the bar, plus any hidden (or meter-less) one with tokens
-      // today, so Σ keeps up with every agent it adds up.
-      var due = root.visibleAgents.map(function(a) { return { id: String(a.id), checkedAt: a.checkedAt } })
+      // Keep checking disconnected providers and contributors to today's
+      // token total even if their badges are hidden.
+      var due = root.agents.filter(function(a) {
+        return root.hiddenAgents.indexOf(String(a.id)) === -1 || a.auth
+      }).map(function(a) { return { id: String(a.id), checkedAt: a.checkedAt } })
       for (var t = 0; t < root.todayByAgent.length; t++) {
         var tid = String(root.todayByAgent[t].id || "")
         if (tid && !due.some(function(d) { return d.id === tid })) due.push({ id: tid, checkedAt: 0 })

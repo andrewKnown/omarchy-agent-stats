@@ -196,6 +196,27 @@ class Caches(unittest.TestCase):
             "help": "Grok's access token has lapsed — start Grok to refresh it.",
         })
 
+    def test_disconnected_provider_without_meters_stays_in_snapshot(self):
+        with Sandbox() as box:
+            box.write_record("codex", {"usageStatusText": "Waiting for auth"})
+            agent = run_read()["agents"][0]
+        self.assertEqual(agent["limits"], [])
+        self.assertEqual(agent["auth"]["status"], "Waiting for auth")
+
+    def test_successful_live_openrouter_clears_old_local_auth_warning(self):
+        with Sandbox() as box:
+            box.write_record("openrouter", {"usageStatusText": "Waiting for auth"})
+            box.write_cache("openrouter-live.json", {"ok": True, "fetchedAt": time.time(), "remaining": 8})
+            agent = run_read("--openrouter-live")["agents"][0]
+        self.assertNotIn("auth", agent)
+        self.assertEqual(agent["prepaid"]["remaining"], 8)
+
+    def test_openrouter_auth_failure_is_visible_before_first_success(self):
+        with Sandbox() as box:
+            box.write_cache("openrouter-live.json", {"ok": False, "error": "key: refused"})
+            agent = run_read("--openrouter-live")["agents"][0]
+        self.assertEqual(agent["auth"]["help"], "key: refused")
+
     def test_healthy_provider_has_no_auth_field(self):
         with Sandbox() as box:
             box.write_record("codex", {"limits": [{"label": "5h", "percent": 0.2}]})
@@ -257,6 +278,27 @@ class ClaudeLimits(unittest.TestCase):
         self.assertEqual([x["percent"] for x in agent["limits"]], [50.0, 27.0])
         self.assertFalse(agent["stale"])
         self.assertNotIn("staleNote", agent)
+        self.assertNotIn("auth", agent)
+
+    def test_live_claude_spend_can_confirm_auth_without_limit_rows(self):
+        agent = self.run_with({"fetchedAt": time.time() - 15})
+        self.assertNotIn("auth", agent)
+
+    def test_recent_claude_auth_failure_surfaces_while_last_limits_are_retained(self):
+        agent = self.run_with({**self.live(), "stale": True, "error": "refused (401)",
+                               "attemptedAt": time.time() - 10})
+        self.assertEqual(agent["auth"]["help"], "refused (401)")
+        self.assertEqual(agent["limits"][0]["percent"], 50)
+
+    def test_future_claude_auth_failure_is_ignored(self):
+        agent = self.run_with({"ok": False, "error": "refused (401)", "attemptedAt": time.time() + 120},
+                              limitsStale=False, usageStatusText="")
+        self.assertNotIn("auth", agent)
+
+    def test_older_claude_auth_failure_cannot_override_later_local_success(self):
+        agent = self.run_with({"ok": False, "error": "refused (401)", "attemptedAt": time.time() - 30},
+                              limitsStale=False, usageStatusText="", limitsFetchedAt=time.time() * 1000)
+        self.assertNotIn("auth", agent)
 
     def test_old_check_or_second_account_is_ignored(self):
         for agent in (self.run_with(self.live(age=1000)),
@@ -280,6 +322,7 @@ class ClaudeLimits(unittest.TestCase):
         agent = self.run_with({**self.live(), "stale": True, "error": "TimeoutError"})
         self.assertTrue(agent["stale"])
         self.assertEqual(agent["staleNote"], "TimeoutError")
+        self.assertEqual(agent["auth"]["status"], "Sign-in expired")
 
     def test_success_time_wins_over_recent_cache_read_time(self):
         agent = self.run_with({"fetchedAt": time.time() - 1800})

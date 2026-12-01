@@ -201,6 +201,17 @@ class ClaudeExtra(unittest.TestCase):
             opener.assert_not_called()
             self.assertIn("lapsed", result["error"])
 
+    def test_expired_credential_reports_a_stable_observation(self):
+        with Sandbox() as box:
+            expires_ms = int((time.time() - 60) * 1000)
+            self.sign_in(expires_ms=expires_ms)
+            r = remote()
+            path = os.path.join(box.plugin_state, "claude-extra.json")
+            first = r.claude_extra(path)
+            r.save_spend(path, first)
+            self.assertEqual(r.claude_extra(path), first)
+            self.assertEqual(first["attemptedAt"], expires_ms / 1000)
+
 
 class Freshness(unittest.TestCase):
     def test_answers_are_due_slightly_early(self):

@@ -197,7 +197,8 @@ def openrouter_live(cache_path):
                 result["limit"], result["limitRemaining"] = limit, min(remaining, limit)
                 result["limitReset"] = text(key.get("limit_reset") or "", 12)
         except (OSError, ValueError, http.client.HTTPException) as error:
-            errors.append("key: " + type(error).__name__)
+            refused = isinstance(error, urllib.error.HTTPError) and error.code in (401, 403)
+            errors.append("key: " + ("refused" if refused else type(error).__name__))
     # Either key may be the one OpenRouter answers /credits for; a refusal
     # only matters when neither gets the balance.
     credit_errors = []
@@ -511,7 +512,7 @@ def claude_extra(cache_path):
     expires = _common.stamp_seconds(oauth.get("expiresAt"))
     if expires and expires <= now:
         return dict(cached, ok=bool(cached.get("ok")), stale=True, retryAt=retry_at,
-                    credentialId=identity, error="sign-in lapsed; opening Claude Code renews it")
+                    credentialId=identity, attemptedAt=expires, error="sign-in lapsed; opening Claude Code renews it")
     if retry_at > now:
         return cached or {"ok": False, "stale": True, "retryAt": retry_at,
                           "credentialId": identity, "error": "waiting before retrying Claude usage"}
@@ -548,9 +549,13 @@ def claude_extra(cache_path):
                 error = "Anthropic asked to wait; retrying at " + time.strftime("%H:%M", time.localtime(time.time() + wait))
             else:
                 error = "refused (%d)" % err.code if err.code in (401, 403) else "HTTP %d" % err.code
-        result = dict(cached, ok=bool(cached.get("ok")), stale=True, error=error, retryAt=time.time() + wait)
+        attempted_at = time.time()
+        result = dict(cached, ok=bool(cached.get("ok")), stale=True, error=error,
+                      attemptedAt=attempted_at, retryAt=attempted_at + wait)
     except (OSError, ValueError, http.client.HTTPException) as err:
-        result = dict(cached, ok=bool(cached.get("ok")), stale=True, error=type(err).__name__, retryAt=time.time() + wait)
+        attempted_at = time.time()
+        result = dict(cached, ok=bool(cached.get("ok")), stale=True, error=type(err).__name__,
+                      attemptedAt=attempted_at, retryAt=attempted_at + wait)
     result["credentialId"] = identity
     save_spend(cache_path, result)
     return result
