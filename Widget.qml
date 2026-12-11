@@ -602,6 +602,36 @@ Panel {
     }
   }
 
+  // Claude's, Grok's and Cursor's sign-ins lapse unless their CLI runs, so
+  // keepalive.py has that CLI renew them in time. On unless switched off.
+  readonly property bool keepSignedIn: setting("keepSignedIn", true) !== false
+  Process {
+    id: keeper
+    command: ["timeout", "600", "python3", "-I", Qt.resolvedUrl("keepalive.py").toString().replace("file://", "")]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var renewed = JSON.parse(text).renewed
+          if (!Array.isArray(renewed) || renewed.length === 0) return
+          root.refresh()
+          // The extra usage check was waiting for Claude's new token.
+          if (renewed.indexOf("claude") !== -1) claudeCheck.run(true)
+        } catch (e) {
+          // Another bar's keeper was already at it.
+        }
+      }
+    }
+  }
+  // Every minute, which also catches a token that lapsed while asleep.
+  Timer {
+    interval: 60000
+    repeat: true
+    running: root.keepSignedIn
+    triggeredOnStart: true
+    onTriggered: if (!keeper.running) keeper.running = true
+  }
+
   Timer {
     interval: root.readMs
     repeat: true

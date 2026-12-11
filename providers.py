@@ -103,6 +103,7 @@ DISPLAY = [
     ("prepaidText", "Prepaid providers show", [("Balance", "Balance"), ("Spent today", "Today"), ("Spent this month", "Month")]),
     ("lowBalanceAt", "Ring when a balance drops to", [("Off", 0), ("$1", 1), ("$5", 5), ("$10", 10), ("$20", 20)]),
     ("openrouterLive", "OpenRouter numbers", [("Local estimates (no network)", False), ("Live from the OpenRouter API", True)]),
+    ("keepSignedIn", "Keep Claude, Grok and Cursor sign-ins fresh", [("Off", False), ("On (their CLI renews them)", True)]),
     ("claudeExtra", "Claude extra usage check", [("Off", False), ("On (asks Anthropic every 5 min)", True)]),
     ("extraText", "Claude extra usage shows", [("Credit left ($ and %)", "Left"), ("Amount spent", "Spent")]),
 ]

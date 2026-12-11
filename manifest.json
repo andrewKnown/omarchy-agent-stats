@@ -34,6 +34,7 @@
       "lowBalanceAt": 5,
       "openrouterLive": false,
       "claudeExtra": false,
+      "keepSignedIn": true,
       "extraText": "Left",
       "updateFrequency": "Off",
       "hiddenAgents": "",
@@ -191,6 +192,13 @@
         "label": "Query OpenRouter directly",
         "defaultValue": false,
         "description": "Asks openrouter.ai once a minute for exact spend today, this week and this month (UTC) and the balance. With a management key, also shows the five highest-token models today and this month. Keys come from OPENROUTER_API_KEY / OPENROUTER_MANAGEMENT_KEY or ~/.config/omarchy/agents/openrouter.json. Off: numbers come from Omarchy's records and spend is counted locally."
+      },
+      {
+        "key": "keepSignedIn",
+        "type": "boolean",
+        "label": "Keep sign-ins fresh",
+        "defaultValue": true,
+        "description": "Just before Claude's, Grok's or Cursor's access token lapses, runs a quota-free command of that CLI (claude -p /usage, grok models, cursor-agent status) so it renews its own sign-in, then collects that provider again."
       },
       {
         "key": "claudeExtra",

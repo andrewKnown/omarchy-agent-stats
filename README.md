@@ -202,6 +202,30 @@ rereads usage when the updater exits. Claude’s optional extra-usage check
 waits at least a minute after Omarchy’s last successful Claude check and
 honors Anthropic’s retry deadline.
 
+## Staying signed in
+
+Claude's, Grok's and Cursor's access tokens last hours, and only their own CLI
+renews them: leave it unused and Omarchy shows "Limits paused". With
+`keepSignedIn` (on by default) the widget checks every minute and, four minutes
+before a token lapses (or as soon as it finds one lapsed, say after sleep), runs
+a command of that CLI that costs no quota:
+
+| Provider | Command |
+|---|---|
+| Claude | `claude -p /usage` |
+| Grok | `grok models` |
+| Cursor and Grok Bot | `cursor-agent status` |
+
+The CLI renews its own sign-in; the widget only reads the expiry time and never
+writes a credential file. Omarchy then collects that provider again. Each
+Omarchy account's home is kept, not only the active one. If a renewal doesn't
+take (offline, or the sign-in is over) it is retried less and less often, up to
+every 30 minutes, and again as soon as the credential file changes.
+
+It can't help where a person has to sign in: a revoked or fully expired
+sign-in, or Google asking for `gcloud auth login` again (Gemini API). Those
+show the warning mark as before.
+
 ## Prepaid balances (OpenRouter)
 
 Prepaid accounts that Omarchy tracks (OpenRouter, DeepSeek, Fireworks) get a
@@ -274,8 +298,9 @@ Omarchy doesn't record this, so the widget asks Anthropic itself: the same
 `https://api.anthropic.com/api/oauth/usage` endpoint Claude Code's `/usage` and
 Omarchy's own collector read, at most every five minutes, with the access token
 Claude Code keeps in `$CLAUDE_CONFIG_DIR/.credentials.json` (default
-`~/.claude`). The token is sent only to api.anthropic.com and never refreshed
-or stored; while it has lapsed the check is skipped until Claude Code next runs.
+`~/.claude`). The token is sent only to api.anthropic.com and never stored;
+while it has lapsed the check is skipped until Claude Code renews it (see
+"Staying signed in").
 The numbers are cached in `~/.local/state/omarchy-agent-stats/claude-extra.json`
 and tied to the Claude Code credential that produced them. With Omarchy-managed
 Claude accounts, the widget displays the active account’s plan limits from
@@ -315,6 +340,7 @@ Set these on the widget's entry in `~/.config/omarchy/shell.json`, or with
 | `prepaidText` | `Balance` | What a prepaid agent shows: `Balance`, `Today` (spent today) or `Month` (spent this month) |
 | `lowBalanceAt` | `5` | Dollars of balance at or below which a prepaid agent gets the ring; `0` turns it off |
 | `openrouterLive` | `false` | Ask openrouter.ai directly for exact spend and balance (see above) |
+| `keepSignedIn` | `true` | Have the Claude, Grok and Cursor CLIs renew their sign-ins before they lapse (see "Staying signed in") |
 | `claudeExtra` | `false` | Ask Anthropic for Claude's extra-usage spend this month (see above) |
 | `extraText` | `Left` | While on extra usage, show the credit `Left` ($ and %) or the amount `Spent` |
 | `warnAt` | `80` | Percentage at which a meter turns urgent |
