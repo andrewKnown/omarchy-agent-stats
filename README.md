@@ -16,7 +16,8 @@ the strip uses:
 
 | Layout | Bar shows |
 |---|---|
-| **Full** (default) | Badges, meters, prepaid / extra text |
+| **Auto** (default) | Full layout while the bar has room; compact badges when it gets crowded |
+| **Full** | Badges, meters, prepaid / extra text |
 | **Compact** | Badges only for every shown provider |
 | **Alerts** | Badges only for providers near a limit, low on balance, or with a free reset; `OK` otherwise |
 | **Summary** | One chip (`OK`, or `2|8%` for count and tightest remaining) |
@@ -25,13 +26,14 @@ the strip uses:
 remaining first), or **Calm** (healthiest first). Near-limit uses the same
 threshold as the low-usage ring (`lowAlertAt` / low balance). **Today total (Σ)**
 can be hidden from the bar. The **Usage…** panel lists every shown provider with
-meters; click a row to launch that agent. In Compact / Alerts / Summary, clicking
-`Σ` or the summary / `OK` chip opens Usage instead of the Agents panel.
+meters; click a row to launch that agent. In Auto's crowded state or Compact /
+Alerts / Summary, clicking `Σ` or the summary / `OK` chip opens Usage instead
+of the Agents panel.
 
 | Action | On an agent | On the token total / summary |
 |---|---|---|
 | Hover | Each limit's % and time to reset | Today's tokens per agent / alert summary |
-| Left click | Open that agent in a terminal | Full: Agents panel · else: Usage list |
+| Left click | Open that agent in a terminal | Full layout: Agents panel · compact / summary layout: Usage list |
 | Right click | Open the menu | Open the menu |
 | Middle click | Refresh usage now | Refresh usage now |
 
@@ -212,9 +214,15 @@ With live OpenRouter checks and a management key that can read analytics, the
 tooltip also shows account-wide tokens reported today, this week (starting
 Monday), and this month in UTC. Analytics also supplies today's and this
 month's spend, the daily average over completed days this month, and the
-monthly average over the last three completed calendar months. Select
+monthly average over the last three completed calendar months. The bar and
+its main spend tooltip use these account analytics figures too, so they don't
+disagree with the averages. Select
 **OpenRouter API** in the widget's right-click menu to enable live checks, or
 **Local estimates** to use Omarchy's saved records.
+
+The OpenRouter tooltip also lists the five models with the most tokens today
+and this month. This model breakdown requires a management key with analytics
+access; without one, the existing spend and balance checks still work.
 
 Omarchy needs a key for OpenRouter. Put it in
 `~/.config/omarchy/agents/openrouter.json` as `{"apiKey": "sk-or-..."}`. Add a
@@ -230,10 +238,12 @@ Spend can come from two places:
   starts counting when installed, so the first day and month show "since"
   times. Spend is account-wide.
 - **Live (`openrouterLive`, off by default).** The widget asks openrouter.ai
-  itself, at most once a minute. With a management key it sums every key's
-  spend today, this week and this month from `GET /api/v1/keys`, so the
-  numbers cover the whole account (UTC days, weeks starting Monday; keys
-  deleted this period drop out of it). With only an API key, it reads that
+  itself, at most once a minute. With a management key it reads account-wide
+  spend today, this week and this month from `POST /api/v1/analytics/query`
+  (UTC days, weeks starting Monday), the same source as its daily and monthly
+  averages. If analytics is unavailable, it falls back to summing the listed
+  keys' credit spend from `GET /api/v1/keys`; those totals can omit BYOK spend,
+  deleted keys, and keys outside the listed workspace. With only an API key, it reads that
   key's own spend and credit limit from `GET /api/v1/key`. The balance comes
   from `GET /api/v1/credits`, with whichever key OpenRouter accepts there. It
   reads the same key file as Omarchy (or `OPENROUTER_API_KEY` /

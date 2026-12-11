@@ -22,7 +22,7 @@
       "refreshIntervalSec": 60,
       "warnAt": 80,
       "badgeStyle": "Letters",
-      "barMode": "Full",
+      "barMode": "Auto",
       "sortOrder": "Name",
       "showTodayTotal": true,
       "activityPulse": false,
@@ -69,13 +69,14 @@
         "type": "enum",
         "label": "Bar layout",
         "options": [
+          "Auto",
           "Full",
           "Compact",
           "Alerts",
           "Summary"
         ],
-        "defaultValue": "Full",
-        "description": "Full: badges and meters. Compact: badges only. Alerts: badges only for providers near a limit (or low balance). Summary: one status chip. Open the Usage panel from the menu (or click \u03a3 / the summary chip) for the full list."
+        "defaultValue": "Auto",
+        "description": "Auto: use Full until the bar gets crowded, then show compact badges. Full: badges and meters. Compact: badges only. Alerts: badges only for providers near a limit (or low balance). Summary: one status chip. Open the Usage panel from the menu (or click \u03a3 / the summary chip) for the full list."
       },
       {
         "key": "sortOrder",
@@ -189,7 +190,7 @@
         "type": "boolean",
         "label": "Query OpenRouter directly",
         "defaultValue": false,
-        "description": "Asks openrouter.ai once a minute for exact spend today, this week and this month (UTC) and the balance. With a management key the spend is the whole account's (every key summed), otherwise the one key's. Keys come from OPENROUTER_API_KEY / OPENROUTER_MANAGEMENT_KEY or ~/.config/omarchy/agents/openrouter.json. Off: numbers come from Omarchy's records and spend is counted locally."
+        "description": "Asks openrouter.ai once a minute for exact spend today, this week and this month (UTC) and the balance. With a management key, also shows the five highest-token models today and this month. Keys come from OPENROUTER_API_KEY / OPENROUTER_MANAGEMENT_KEY or ~/.config/omarchy/agents/openrouter.json. Off: numbers come from Omarchy's records and spend is counted locally."
       },
       {
         "key": "claudeExtra",

@@ -127,11 +127,43 @@ def account_analytics(manager, now):
         spend = {
             "date": today.isoformat(),
             "today": costs.get(today, 0),
+            "week": sum(value for day, value in costs.items() if day >= week),
             "month": month_spend,
             "dailyAverage": (month_spend - costs.get(today, 0)) / completed_days if completed_days else None,
             "monthlyAverage": sum(value for day, value in costs.items() if day < month) / 3,
         }
     return tokens, spend
+
+
+def account_model_usage(manager, now):
+    """Top five models by total tokens today and this UTC month."""
+    today = now.date()
+    month = today.replace(day=1)
+    end = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def query(start):
+        response = openrouter_get("/analytics/query", manager, payload={
+            "metrics": ["tokens_total"],
+            "dimensions": ["model"],
+            "time_range": {"start": start.isoformat() + "T00:00:00Z", "end": end},
+            "limit": 1000,
+        })
+        rows, metadata = response.get("data"), response.get("metadata")
+        if not isinstance(rows, list) or not isinstance(metadata, dict) or metadata.get("truncated") is not False:
+            raise ValueError("incomplete model results")
+        totals = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("invalid model row")
+            model, count = row.get("model"), row.get("tokens_total")
+            if (not isinstance(model, str) or not model or len(model) > 160
+                    or type(count) is not int or not 0 <= count < 10**13):
+                raise ValueError("invalid model row")
+            totals[model] = totals.get(model, 0) + count
+        return [{"model": model, "tokens": count}
+                for model, count in sorted(totals.items(), key=lambda item: (-item[1], item[0]))[:5]]
+
+    return {"today": query(today), "month": query(month)}
 
 
 def account_spend(manager):
@@ -163,26 +195,36 @@ def openrouter_live(cache_path):
     if cached.get("ok") and not FORCED and 0 <= time.time() - fetched < still_fresh(age_arg("openrouter-age", OPENROUTER_MIN_AGE, 30)):
         return cached
     result, errors = {}, []
-    # With a management key, spend is the whole account's: every key summed.
+    # With a management key, spend is the whole account's. Analytics is the
+    # account ledger OpenRouter's Activity page uses; key counters omit keys
+    # outside the listed workspace, deleted keys, and BYOK spend.
     if manager:
-        try:
-            spend, count = account_spend(manager)
-            result.update(spend, scope="account", keyCount=count)
-        except (OSError, ValueError, http.client.HTTPException) as error:
-            refused = isinstance(error, urllib.error.HTTPError) and error.code in (401, 403)
-            errors.append("keys: " + ("refused" if refused else type(error).__name__))
-            # A slow or failed answer isn't a refusal: keep the account's last
-            # figures rather than swap in one key's, which tell another story.
-            if not refused and cached.get("ok") and cached.get("scope") == "account":
-                result.update({k: cached[k] for k in ("today", "week", "month", "scope", "keyCount") if k in cached})
         try:
             tokens, spend_stats = account_analytics(manager, datetime.now(timezone.utc))
             result["tokens"] = tokens
             if spend_stats is not None:
                 result["spendStats"] = spend_stats
+                result.update({name: round(spend_stats[name], 4) for name in ("today", "week", "month")},
+                              scope="account", spendSource="analytics")
         except (OSError, ValueError, http.client.HTTPException):
-            # Token analytics permissions and availability are independent of spend.
+            # Analytics may need a permission the keys listing doesn't.
             pass
+        try:
+            result["topModels"] = account_model_usage(manager, datetime.now(timezone.utc))
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        if "spendSource" not in result:
+            try:
+                spend, count = account_spend(manager)
+                result.update(spend, scope="account", keyCount=count, spendSource="keys")
+            except (OSError, ValueError, http.client.HTTPException) as error:
+                refused = isinstance(error, urllib.error.HTTPError) and error.code in (401, 403)
+                errors.append("keys: " + ("refused" if refused else type(error).__name__))
+                # A slow or failed answer isn't a refusal: keep the account's last
+                # figures rather than swap in one key's, which tell another story.
+                if not refused and cached.get("ok") and cached.get("scope") == "account":
+                    result.update({k: cached[k] for k in ("today", "week", "month", "scope", "keyCount", "spendSource")
+                                   if k in cached})
     # Otherwise, or if that failed, the one key's own spend and limit.
     if api and "scope" not in result:
         try:

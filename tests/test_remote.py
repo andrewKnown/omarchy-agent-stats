@@ -261,6 +261,41 @@ class OpenRouter(unittest.TestCase):
         self.assertEqual(result["remaining"], 12.4)
         self.assertFalse(result["stale"])
 
+    def test_analytics_is_the_primary_account_spend(self):
+        with Sandbox() as box:
+            self.keys(box, apiKey="inference", managementKey="manager")
+            r = remote()
+            now = datetime.now(timezone.utc)
+            start = now.date().replace(day=1)
+            previous = start - timedelta(days=1)
+
+            def get(path, key, kind=dict, *, payload=None):
+                if path.startswith("/analytics"):
+                    return {"data": [
+                        {"date__day": start.isoformat() + "T00:00:00Z", "tokens_total": 100,
+                         "total_usage": 2.25},
+                        {"date__day": now.date().isoformat() + "T00:00:00Z", "tokens_total": 200,
+                         "total_usage": 0.75},
+                        {"date__day": previous.isoformat() + "T00:00:00Z", "tokens_total": 50,
+                         "total_usage": 3},
+                    ], "metadata": {"truncated": False}}
+                return self.fake()(path, key, kind, payload=payload)
+            r.openrouter_get = get
+            result = r.openrouter_live(os.path.join(box.plugin_state, "or.json"))
+        self.assertEqual((result["today"], result["month"]), (0.75, 3.0))
+        self.assertEqual((result["scope"], result["spendSource"]), ("account", "analytics"))
+        week = now.date() - timedelta(days=now.weekday())
+        self.assertEqual(result["spendStats"]["week"],
+                         0.75 + (2.25 if start >= week else 0.0) + (3.0 if previous >= week else 0.0))
+
+    def test_unavailable_analytics_falls_back_to_key_spend(self):
+        with Sandbox() as box:
+            self.keys(box, apiKey="inference", managementKey="manager")
+            r = remote()
+            r.openrouter_get = self.fake()
+            result = r.openrouter_live(os.path.join(box.plugin_state, "or.json"))
+        self.assertEqual((result["today"], result["month"], result["spendSource"]), (1.5, 4.0, "keys"))
+
     def test_refused_management_key_falls_back_to_one_key(self):
         with Sandbox() as box:
             self.keys(box, apiKey="inference", managementKey="manager")

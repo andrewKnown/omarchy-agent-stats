@@ -154,6 +154,7 @@ class Caches(unittest.TestCase):
                                             "perProject": [], "checkedAt": time.time()})
             out = run_read("--openrouter-live", "--gemini-projects=proj-abcdef")
         self.assertEqual(out["todayTokens"], 1750)
+        self.assertEqual(next(a for a in out["agents"] if a["id"] == "openrouter")["prepaid"]["today"], 0.1)
         self.assertEqual([(t["id"], t["tokens"]) for t in out["todayByAgent"]],
                          [("claude", 1000), ("gemini-api", 250), ("openrouter", 500)])
 

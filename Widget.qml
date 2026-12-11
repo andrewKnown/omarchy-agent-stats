@@ -48,11 +48,35 @@ Panel {
   }
   property var busyIds: []
   readonly property bool useLogos: String(setting("badgeStyle", "Letters")) === "Logos"
-  readonly property var barModes: ["Full", "Compact", "Alerts", "Summary"]
+  readonly property var barModes: ["Auto", "Full", "Compact", "Alerts", "Summary"]
   readonly property string barMode: {
-    var v = String(setting("barMode", "Full"))
-    return barModes.indexOf(v) !== -1 ? v : "Full"
+    var v = String(setting("barMode", "Auto"))
+    return barModes.indexOf(v) !== -1 ? v : "Auto"
   }
+  // Keep a little clear space on the bar. The host exposes each widget slot,
+  // so compare this instance's natural width with the space left by its peers
+  // on the same monitor instead of guessing from the screen resolution alone.
+  function availableWidthForThisBar() {
+    if (!bar || vertical || !bar.moduleSlots) return 0
+    var ownSlot = null
+    var slots = bar.moduleSlots
+    for (var i = 0; i < slots.length; i++) {
+      if (slots[i] && slots[i].activeItem === root) { ownSlot = slots[i]; break }
+    }
+    if (!ownSlot || !ownSlot.window || !ownSlot.window.screen) return 0
+    var screenWidth = Number(ownSlot.window.screen.width) || 0
+    if (screenWidth <= 0) return 0
+    var occupied = 0
+    for (var j = 0; j < slots.length; j++) {
+      var slot = slots[j]
+      if (slot && slot !== ownSlot && slot.window === ownSlot.window && slot.visible)
+        occupied += Number(slot.widgetWidth) || 0
+    }
+    return Math.max(0, screenWidth - occupied - Math.max(Style.space(120), screenWidth * 0.12))
+  }
+  property real autoExpandedWidth: 0
+  readonly property bool autoCollapsed: barMode === "Auto" && autoExpandedWidth > 0
+    && availableWidthForThisBar() > 0 && autoExpandedWidth > availableWidthForThisBar()
   readonly property var sortOrders: ["Name", "Critical", "Calm"]
   readonly property string sortOrder: {
     var v = String(setting("sortOrder", "Name"))
@@ -60,7 +84,7 @@ Panel {
   }
   readonly property bool showTodayTotal: setting("showTodayTotal", true) !== false
   // Compact and Alerts only draw badges in the bar; Full keeps meters.
-  readonly property bool iconsOnly: barMode === "Compact" || barMode === "Alerts"
+  readonly property bool iconsOnly: autoCollapsed || barMode === "Compact" || barMode === "Alerts"
   readonly property bool summaryMode: barMode === "Summary"
   readonly property bool activityPulse: setting("activityPulse", false) === true
   // Low usage alert: a ring around an agent once any of its limits has this
@@ -219,7 +243,7 @@ Panel {
     if (button === Qt.MiddleButton) refreshNow()
     else if (button === Qt.RightButton) toggleMenu()
     else if (agent) activateAgent(agent)
-    else if (barMode === "Full") openPanel()
+    else if (!iconsOnly && !summaryMode) openPanel()
     else toggleUsage()
   }
 
@@ -296,7 +320,13 @@ Panel {
     if (n >= 100) return sign + n.toFixed(0)
     return sign + n.toFixed(2)
   }
-  function prepaidLabel(p) {
+  function prepaidLabel(agent) {
+    var p = agent.prepaid
+    if (agent.id === "openrouter" && openrouterLive && prepaidText !== "Balance") {
+      var stats = p.spendSource === "analytics" ? p.spendStats : null
+      return money(stats ? stats.today : null, p.currency) + "/d · "
+        + money(stats ? stats.month : null, p.currency) + "/mo"
+    }
     if (prepaidText === "Today") return money(p.today, p.currency) + "/d"
     if (prepaidText === "Month") return money(p.month, p.currency) + "/mo"
     return money(p.remaining, p.currency)
@@ -661,19 +691,33 @@ Panel {
       if (p.monthSince) spent += " (since " + sinceText(p.monthSince) + ")"
       lines.push(spent)
       lines.push(!p.live ? "From Omarchy's balance, counted locally"
-        : p.scope === "account" ? "Live from OpenRouter, all " + (p.keyCount || 0) + " keys (UTC days)"
+        : p.scope === "account" && p.spendSource === "analytics" ? "OpenRouter analytics visible to the management key (UTC days)"
+        : p.scope === "account" ? "Live from OpenRouter, " + (p.keyCount || 0) + " listed keys (UTC days)"
         : "Live from OpenRouter, this key only (UTC days)")
       var tokens = p.tokens
       if (tokens && [tokens.today, tokens.week, tokens.month].every(
           n => Number.isSafeInteger(n) && n >= 0)) {
         var locale = Qt.locale()
-        lines.push("Account tokens (UTC): " + tokens.today.toLocaleString(locale, "f", 0) + " today · "
+        lines.push("Analytics tokens (UTC): " + tokens.today.toLocaleString(locale, "f", 0) + " today · "
           + tokens.week.toLocaleString(locale, "f", 0) + " this week · "
           + tokens.month.toLocaleString(locale, "f", 0) + " this month")
       }
+      var topModels = p.topModels || {}
+      function modelLines(period, label) {
+        var rows = topModels[period] || []
+        if (!rows.length) return
+        lines.push("Top models " + label + " (tokens):")
+        for (var i = 0; i < rows.length && i < 5; i++) {
+          var modelName = String(rows[i].model || "").replace(/[<>]/g, "")
+          lines.push("  " + (i + 1) + ". " + modelName + " · "
+            + Number(rows[i].tokens || 0).toLocaleString(Qt.locale(), "f", 0))
+        }
+      }
+      modelLines("today", "today")
+      modelLines("month", "this month")
       var stats = p.spendStats
       if (stats) {
-        lines.push("Account spend (UTC): " + money(stats.today, p.currency) + " today · "
+        lines.push("Analytics spend (UTC): " + money(stats.today, p.currency) + " today · "
           + money(stats.month, p.currency) + " this month")
         if (typeof stats.dailyAverage === "number")
           lines.push("Average per day (completed days this month): " + money(stats.dailyAverage, p.currency))
@@ -750,7 +794,7 @@ Panel {
     for (var i = 0; i < todayByAgent.length; i++)
       lines.push("  " + todayByAgent[i].name + ": " + formatTokens(Number(todayByAgent[i].tokens)))
     lines.push("")
-    lines.push((barMode === "Full" ? "Click: Agents panel" : "Click: usage list")
+    lines.push((!iconsOnly && !summaryMode ? "Click: Agents panel" : "Click: usage list")
       + " · Right: menu · Middle: refresh")
     return lines.join("\n")
   }
@@ -805,6 +849,12 @@ Panel {
   visible: visibleAgents.length > 0 || todayTokens > 0 || summaryMode
   implicitWidth: vertical ? barSize : row.implicitWidth + 4
   implicitHeight: vertical ? row.implicitHeight + 4 : barSize
+  onImplicitWidthChanged: {
+    if (barMode === "Auto" && !autoCollapsed) autoExpandedWidth = implicitWidth
+  }
+  Component.onCompleted: Qt.callLater(function() {
+    if (root.barMode === "Auto" && !root.autoCollapsed) root.autoExpandedWidth = root.implicitWidth
+  })
 
   Grid {
     id: row
@@ -1104,7 +1154,7 @@ Panel {
             readonly property bool extraShown: root.showExtra(agentItem.modelData)
             visible: !root.iconsOnly && (!!agentItem.modelData.prepaid || extraShown || !!agentItem.modelData.gemini)
             textFormat: Text.PlainText
-            text: agentItem.modelData.prepaid ? root.prepaidLabel(agentItem.modelData.prepaid)
+            text: agentItem.modelData.prepaid ? root.prepaidLabel(agentItem.modelData)
               : extraShown ? root.extraLabel(agentItem.modelData.extra)
               : agentItem.modelData.gemini ? root.formatTokens(agentItem.modelData.gemini.tokens) : ""
             color: root.balanceLow(agentItem.modelData) || (extraShown && (root.extraSpent(agentItem.modelData)
@@ -1518,7 +1568,7 @@ Panel {
                       var a = usageRow.modelData
                       if (root.authBroken(a)) return a.auth.status || "Disconnected"
                       if (root.exhausted(a)) return "Exhausted"
-                      if (a.prepaid) return root.prepaidLabel(a.prepaid)
+                      if (a.prepaid) return root.prepaidLabel(a)
                       if (root.showExtra(a)) return root.extraLabel(a.extra)
                       if (a.gemini) return root.formatTokens(a.gemini.tokens)
                       if (a.limits.length > 0) return root.formatPercent(root.remaining(a)) + "% left"

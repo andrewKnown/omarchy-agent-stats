@@ -301,7 +301,8 @@ def main():
             prepaid = {"remaining": live.get("remaining"), "funded": live.get("funded"), "spent": live.get("spent"),
                        "currency": "USD", "today": live.get("today"), "week": live.get("week"),
                        "month": live.get("month"), "todaySince": "", "monthSince": "", "live": True,
-                       "scope": text(live.get("scope") or "", 8), "keyCount": live.get("keyCount")}
+                       "scope": text(live.get("scope") or "", 8), "keyCount": live.get("keyCount"),
+                       "spendSource": text(live.get("spendSource") or "", 12)}
             tokens = live.get("tokens")
             if isinstance(tokens, dict) and tokens.get("date") == datetime.now(timezone.utc).date().isoformat():
                 prepaid["tokens"] = tokens
@@ -314,6 +315,15 @@ def main():
                 stats = live.get("spendStats")
                 if isinstance(stats, dict) and stats.get("date") == tokens["date"]:
                     prepaid["spendStats"] = stats
+            top_models = live.get("topModels")
+            if isinstance(top_models, dict):
+                prepaid["topModels"] = {
+                    period: [row for row in rows[:5] if isinstance(row, dict)
+                             and isinstance(row.get("model"), str) and len(row["model"]) <= 160
+                             and type(row.get("tokens")) is int and 0 <= row["tokens"] < 10**13]
+                    for period, rows in top_models.items()
+                    if period in ("today", "month") and isinstance(rows, list)
+                }
             if prepaid["remaining"] is None and obalance:
                 prepaid.update(remaining=obalance["remaining"], funded=obalance["funded"], spent=obalance["spent"])
             if live.get("scope") == "account":
